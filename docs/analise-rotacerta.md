@@ -2,7 +2,7 @@
 
 ### Notas
 
-- SSL, já no login o app retornou o html do servidor. (Next? Django? É Next)
+- SSL, já no login o app retornou o html do servidor.
 - Autenticação via authorization: Bearer token, token de refresh via cookie
 - Ao atualizar as informações a cada 30s, é executado a request em entregas
 - Ao clicar na linha da tabela "Atualizados recentemente", abre um drawer com as informações de entregas/{id}
@@ -14,10 +14,15 @@
 - Não há nenhuma menção à minha empresa nas requisições, deve ser feito via token JWT, ou requisição extra no banco.
 - Há guards de rota, para me direcionar à tela inicial quando estou logado
 - As atualizações da aplicação a cada 30s é via polling, não via webhook
+- As requisições cURL falham sem o header "x-rc-client: portal-web/3.4.1" :
+
+### Correções
+
+- Aparentemente o site é um SPA do react com Vite, não um SSL como imaginava
 
 ---
 
-### Sessão:
+### Sessão
 
 request: POST `https://rotacerta.solucoesterceirizadas.com.br/api/_/auth/sessao`  
 payload: `{login: "", senha: ""}`
@@ -198,15 +203,6 @@ request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/entregas/R
 }
 ```
 
-### Filtros
-
-request: `here`
-payload:`here`
-
-```json
-
-```
-
 --
 
 ### Teste de acesso externo à API
@@ -214,7 +210,7 @@ payload:`here`
 ```sh
 curl -sS "https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/painel/resumo" \
 -H "accept: application/json" \
--H "authorization: Bearer $TOKEN_ROTACERTA" \
+-H "authorization: $TOKEN_ROTACERTA" \
 -H "x-rc-client: portal-web/3.4.1" | jq .
 ```
 
