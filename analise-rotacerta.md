@@ -3,7 +3,7 @@
 ### Notas
 
 - SSL, já no login o app retornou o html do servidor. (Next? Django? É Next)
-- Autenticação via authorization: Bearer token
+- Autenticação via authorization: Bearer token, token de refresh via cookie
 - Ao atualizar as informações a cada 30s, é executado a request em entregas
 - Ao clicar na linha da tabela "Atualizados recentemente", abre um drawer com as informações de entregas/{id}
 - A API usada é interna ao SSL, não ficou claro qual API devo usar para meus testes e o que será usado na avaliação técnica
@@ -28,6 +28,20 @@ payload: `{login: "", senha: ""}`
     "liberado": true (se eu colocar liberado true fora do período, a aplicação responde?)
 }
 ```
+
+request: POST `https://rotacerta.solucoesterceirizadas.com.br/api/_/auth/renovar`  
+nota: request automatica para renovação do token
+
+### Filtros
+
+request: POST `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/entregas?pagina=1&por_pagina=20&busca=RC6&ordenar=-criado_em`  
+paramns:
+
+- "busca (código, nota fiscal, destinatário e destino)",
+- "status (todas, aguardando_coleta, coletada, em_transferencia, em_rota_entrega ["saiu para entrega", safados], entregue, ocorrencia, devolvida, cancelada)
+- "uf_destino (todas UF caixa alta)"
+- "atualizado_desde (2026-12-07T16:24 [data.toISOString?])
+- "ordenar (-criado_em ["mais recente primeiro"], -atualizado_em ["Atualizados recentemente"], atualizado_em ["atualizados há tempos], criado_em [NÃO EXISTE])
 
 ### Resumo
 
