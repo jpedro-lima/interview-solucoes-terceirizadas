@@ -13,6 +13,7 @@
 - Os filtros funcionam por QueryString, e mantém o estado indo de página em página.
 - Não há nenhuma menção à minha empresa nas requisições, deve ser feito via token JWT, ou requisição extra no banco.
 - Há guards de rota, para me direcionar à tela inicial quando estou logado
+- As atualizações da aplicação a cada 30s é via polling, não via webhook
 
 ---
 
@@ -31,6 +32,23 @@ payload: `{login: "", senha: ""}`
 
 request: POST `https://rotacerta.solucoesterceirizadas.com.br/api/_/auth/renovar`  
 nota: request automatica para renovação do token
+
+### Estado
+
+request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/conta/estado`
+
+```json
+{
+	"nome_empresa": "Atacadista Vasconcelos Ltda.",
+	"login": "",
+	"liberado": true,
+	"fim_em": "2026-12-08T07:00:00-03:00",
+	"envio_link": "",
+	"encerrado": false,
+	"prazo_envio_em": "2026-12-08T11:00:00-03:00",
+	"perfil": "respondido"
+}
+```
 
 ### Filtros
 
