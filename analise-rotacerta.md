@@ -2,13 +2,17 @@
 
 ### Notas
 
-- SSL, já no login o app retornou o html do servidor. (Next? Django?)
+- SSL, já no login o app retornou o html do servidor. (Next? Django? É Next)
 - Autenticação via authorization: Bearer token
 - Ao atualizar as informações a cada 30s, é executado a request em entregas
 - Ao clicar na linha da tabela "Atualizados recentemente", abre um drawer com as informações de entregas/{id}
 - A API usada é interna ao SSL, não ficou claro qual API devo usar para meus testes e o que será usado na avaliação técnica
+  - Vou supor que é a mesma api interna do Next.
 - Sou a empresa Atacadista Vasconcelos Ltda. e a plataforma tem como propósito acompanhar minhas entregas.
-- Há filtros no painel grafico de estados. Ao clicar sou direcionao ao Entregas com o filtro aplicado
+- Há filtros no painel grafico de estados. Ao clicar sou direcionado para a página "Entregas" com o filtro de Estados aplicado.
+- Os filtros funcionam por QueryString, e mantém o estado indo de página em página.
+- Não há nenhuma menção à minha empresa nas requisições, deve ser feito via token JWT, ou requisição extra no banco.
+- Há guards de rota, para me direcionar à tela inicial quando estou logado
 
 ---
 
@@ -17,7 +21,7 @@
 request: POST `https://rotacerta.solucoesterceirizadas.com.br/api/_/auth/sessao`  
 payload: `{login: "", senha: ""}`
 
-```
+```json
 {
     "access_token": "",
     "expira_em": "2026-12-04T12:19:36-03:00",
@@ -29,7 +33,7 @@ payload: `{login: "", senha: ""}`
 
 request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/painel/resumo`
 
-```
+```json
 "por_status": {
         "aguardando_coleta": 13,
         "cancelada": 59,
@@ -75,19 +79,10 @@ request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/painel/res
 
 ### Entregas
 
-request: `here`
-payload:`here`
-
-```
-
-```
-
-### Entregas
-
 request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/entregas?ordenar=-atualizado_em&por_pagina=8`
 QueryString:`ordernar=-atualizado_em` `por_pagina=8`
 
-```
+```json
  "itens": [
         {
             "codigo_rastreio": "RC0MTE67HP0J",
@@ -130,7 +125,7 @@ QueryString:`ordernar=-atualizado_em` `por_pagina=8`
 
 request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/entregas/RC3GW4JLM3CA`
 
-```
+```json
 {
     "codigo_rastreio": "RC3GW4JLM3CA",
     "nota_fiscal": "933569",
@@ -171,4 +166,135 @@ request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/entregas/R
 }
 ```
 
+### Filtros
+
+request: `here`
+payload:`here`
+
+```json
+
+```
+
 --
+
+### Teste de acesso externo à API
+
+```sh
+curl -sS "https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/painel/resumo" \
+-H "accept: application/json" \
+-H "authorization: Bearer $TOKEN_ROTACERTA" \
+-H "x-rc-client: portal-web/3.4.1" | jq .
+```
+
+```json
+{
+	"por_status": {
+		"em_transferencia": 14,
+		"cancelada": 61,
+		"entregue": 1250,
+		"ocorrencia": 3,
+		"aguardando_coleta": 14,
+		"devolvida": 91,
+		"coletada": 11,
+		"em_rota_entrega": 6
+	},
+	"entregues_hoje": 201,
+	"por_dia": [
+		{
+			"dia": "2026-11-21",
+			"criadas": 22,
+			"entregues": 17
+		},
+		{
+			"dia": "2026-11-22",
+			"criadas": 24,
+			"entregues": 12
+		},
+		{
+			"dia": "2026-11-23",
+			"criadas": 11,
+			"entregues": 19
+		},
+		{
+			"dia": "2026-11-24",
+			"criadas": 12,
+			"entregues": 20
+		},
+		{
+			"dia": "2026-11-25",
+			"criadas": 20,
+			"entregues": 21
+		},
+		{
+			"dia": "2026-11-26",
+			"criadas": 23,
+			"entregues": 14
+		},
+		{
+			"dia": "2026-11-27",
+			"criadas": 20,
+			"entregues": 10
+		},
+		{
+			"dia": "2026-11-28",
+			"criadas": 18,
+			"entregues": 15
+		},
+		{
+			"dia": "2026-11-29",
+			"criadas": 13,
+			"entregues": 19
+		},
+		{
+			"dia": "2026-11-30",
+			"criadas": 14,
+			"entregues": 13
+		},
+		{
+			"dia": "2026-12-01",
+			"criadas": 14,
+			"entregues": 19
+		},
+		{
+			"dia": "2026-12-02",
+			"criadas": 16,
+			"entregues": 13
+		},
+		{
+			"dia": "2026-12-03",
+			"criadas": 25,
+			"entregues": 27
+		},
+		{
+			"dia": "2026-12-04",
+			"criadas": 238,
+			"entregues": 201
+		}
+	],
+	"indicadores": {
+		"pontualidade": 0.895,
+		"em_transito": 34,
+		"atrasadas": 0,
+		"tempo_medio_dias": 2.1
+	},
+	"por_uf": {
+		"BA": 3,
+		"CE": 1,
+		"GO": 1,
+		"MA": 3,
+		"MG": 2,
+		"MS": 1,
+		"MT": 1,
+		"PA": 2,
+		"PB": 1,
+		"PE": 1,
+		"PR": 3,
+		"RJ": 4,
+		"RN": 2,
+		"RR": 1,
+		"RS": 1,
+		"SC": 2,
+		"SP": 5
+	}
+}
+```
