@@ -31,7 +31,7 @@ Como os nomes de dados são os da API externa em todo o caminho (API externa →
   - `DTZ`: datas sempre com fuso;
   - `T20`: sem `print`, só o logger;
   - `ERA`: sem código comentado.
-- A arquitetura é MVC simples (ver 1.1).
+- A arquitetura é em camadas: controllers, schemas, models e services (ver 1.1).
 
 ---
 
@@ -59,7 +59,7 @@ rotacerta/
 | O front lê apenas o nosso banco | Se a API externa falhar, o front continua funcionando com os últimos dados. Os únicos erros que o front vê são os nossos |
 | Cada entrega aparece uma única vez, e a atualização mais recente prevalece | O upsert usa `codigo_rastreio` e só sobrescreve quando o `atualizado_em` recebido é maior que o salvo |
 | Indicadores vêm do `/v2/painel/resumo` externo | A cada ciclo gravamos uma cópia do resumo e servimos a mais recente. Não calculamos indicadores por SQL |
-| Acesso só por HTTPS, na porta 443 | O nginx serve o front e repassa `/api` para a API, então tudo fica na mesma origem e dispensa CORS. A API não expõe porta. O banco expõe a 5432 só para o acesso por JDBC |
+| Acesso só por HTTPS, na porta 443 | O nginx serve o front e repassa `/api` para a API, então tudo fica na mesma origem e dispensa CORS. A API não expõe porta (até o passo 3.5.2, publica `127.0.0.1:8000` só para o desenvolvimento). O banco expõe a 5432 só para o acesso por JDBC |
 
 ---
 
@@ -73,7 +73,7 @@ rotacerta/
   - mais `sqlalchemy` (o Core serve de query builder), `asyncpg`, `pydantic-settings` e `rich`, adicionados com `uv add`;
   - no grupo `dev`, `ruff` e `mypy` (ver os padrões de qualidade no topo).
 - O uvicorn roda com **um único worker**, para que só exista um conjunto de tarefas de sincronização.
-- Arquitetura **MVC simples**: models, views e controllers, mais uma pasta `services/` para o que fica fora do MVC.
+- **Arquitetura em camadas**, a mais comum em FastAPI: controllers, schemas, models e services. É um MVC sem a view: numa API pura não há HTML, e o que sai é o JSON definido pelos schemas.
 
 ```
 rotacerta-console/
@@ -81,23 +81,24 @@ rotacerta-console/
 ├── pyproject.toml · uv.lock · .python-version
 └── src/rotacerta_console/
     ├── main.py                    # app, lifespan, middleware de log, handler de ApiError, include_router
-    ├── config.py                  # Settings lidas do .env
+    ├── config.py                  # Settings lidas do .env e o fuso BRT (-03:00)
     ├── logger.py                  # rich: log por request recebida e por chamada externa
     ├── database.py                # engine async e conexão
-    ├── models/                    # M: tabela + funções de leitura e gravação (seção 2.0)
+    ├── models/                    # tabela + funções de leitura e gravação (seção 2.0)
     │   ├── metadata.py
     │   ├── addresses.py · deliveries.py · occurrences.py
     │   └── summaries.py · external_requests.py · sync_state.py
-    ├── views/                     # V: schemas Pydantic de entrada e saída da nossa API
+    ├── schemas/                   # contrato JSON da nossa API: Pydantic de entrada e saída
+    │   ├── common.py              # paginação (PageParams) e data sem fuso lida como horário de Brasília
     │   ├── deliveries.py · occurrences.py · summary.py
     │   └── sync.py · external_requests.py · errors.py
-    ├── controllers/               # C: um APIRouter por grupo de rotas (ver 1.4)
+    ├── controllers/               # HTTP: um APIRouter por grupo de rotas (ver 1.4)
     │   ├── deliveries.py          # /entregas e /entregas/{codigo_rastreio}/ocorrencias
     │   ├── dashboard.py           # /painel/resumo
     │   ├── sync.py                # /sincronizacao
     │   ├── external_requests.py   # /requisicoes e /metricas
     │   └── errors.py              # ApiError
-    └── services/                  # fora do MVC
+    └── services/                  # integração externa e tarefas em segundo plano
         ├── rotacerta/
         │   ├── client.py          # único ponto que fala com a API externa (ver 1.2)
         │   └── schemas.py         # Pydantic do JSON externo
@@ -111,12 +112,15 @@ rotacerta-console/
 
 | Camada | Faz | Não faz |
 |---|---|---|
-| **Model** (`models/`) | Define a `Table` e as funções que leem e gravam nela: upserts, listagem com filtros e CRUD. Devolve linhas, ou `None` quando não encontra | Conhecer HTTP, as views ou a API externa |
-| **View** (`views/`) | Schemas Pydantic do JSON de entrada e saída: `DeliveryOut`, `DeliveryPage`, `DeliveryCreate`, `ErrorOut`… | Ter lógica além da validação |
-| **Controller** (`controllers/`) | `APIRouter`: lê os parâmetros (`Annotated[..., Query()]`), chama models ou services e devolve views. Erros sobem como `ApiError(status, erro, mensagem)`, que o handler do `main.py` converte em `{"erro", "mensagem"}` | Escrever SQL ou chamar a API externa |
-| **Service** (`services/`) | Cliente da API externa e tarefas de sincronização. Grava pelos models | Importar controllers ou views |
+| **Controller** (`controllers/`) | `APIRouter`: lê os parâmetros (`Annotated[..., Query()]`), chama models ou services e devolve schemas (`response_model`). Erros sobem como `ApiError(status, erro, mensagem)`, que o handler do `main.py` converte em `{"erro", "mensagem"}` | Escrever SQL ou chamar a API externa |
+| **Schema** (`schemas/`) | Pydantic do JSON de entrada e saída: `DeliveryOut`, `DeliveryPage`, `DeliveryCreate`, `ErrorOut`… Valida a entrada, recorta a resposta e documenta o Swagger | Ter lógica além da validação |
+| **Model** (`models/`) | Define a `Table` e as funções que leem e gravam nela: upserts, listagem com filtros e CRUD. Devolve linhas, ou `None` quando não encontra | Conhecer HTTP, os schemas da API ou a API externa |
+| **Service** (`services/`) | Lógica que vai além de uma consulta: cliente da API externa, tarefas de sincronização e espera do detalhe sob demanda. Grava pelos models | Importar controllers ou os schemas da API |
 
-Sentido das dependências: controllers → views, models e services; services → models; models → só `database` e `metadata`. Nenhuma camada importa a de cima.
+- **Sentido das dependências:** controllers → schemas, models e services; services → models; schemas → models só para tipos de domínio (ex.: `SyncTask`, os valores da coluna `tarefa`); models → só `database` e `metadata`. Nenhuma camada importa a de cima.
+- **Services só quando há lógica:** um controller que só lista ou edita chama o model direto, sem um service que apenas repasse a chamada.
+- **Dois tipos de schema:** `schemas/` descreve a nossa API; `services/rotacerta/schemas.py` descreve o JSON da API externa.
+- **Fuso `BRT` no `config.py`:** `schemas/` (entrada e saída de datas) e `services/` (datas enviadas à API externa) usam o mesmo `-03:00`. Ele fica no `config.py` porque services não importa `schemas/`.
 
 ### 1.2 Cliente da API externa (`services/rotacerta/`)
 
@@ -239,7 +243,7 @@ Os logs são em português.
 | 1.7.3 | Cliente externo: sessão, limitador, tentativas e registro | Ficar mais de 10 min rodando: renovações sem `sessao_invalida`, nenhum 429 em `requisicoes_externas` |
 | 1.7.4 | Carga inicial, monitoramento e cópia do resumo | `count(*)` de `entregas` igual ao `total` externo; o monitoramento pega as entregas novas em até 30 s |
 | 1.7.5 | Fila de histórico e detalhe sob demanda | Pendentes chegando a 0 em cerca de 45 min; o detalhe aberto ganha o histórico em até 5 s |
-| 1.7.6 | Controllers e views de leitura: entregas, resumo e sincronização | Filtros e paginação via `/api/docs` |
+| 1.7.6 | Controllers e schemas de leitura: entregas, resumo e sincronização | Filtros e paginação via `/api/docs` |
 | 1.7.7 | CRUD de entregas e ocorrências | Edição local sobrevive aos ciclos do monitoramento; 404 do detalhe marca `historico_em` |
 | 1.7.8 | `/requisicoes` e `/metricas` | Totais iguais à contagem de linhas de `requisicoes_externas` |
 
@@ -369,6 +373,8 @@ db:
 ```
 
 - A API só sobe depois que o banco estiver saudável (`depends_on: db: condition: service_healthy`). Ela conecta em `postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}`.
+- Redes: `database` liga o `db` à `api`, e `rotacerta` liga a `api` ao `front`. O front não enxerga o banco.
+- Até o passo 3.5.2, o serviço `api` também publica `127.0.0.1:8000`, para o Swagger abrir durante o desenvolvimento. Depois disso, a entrada é só pelo nginx.
 - Variáveis: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST=db` e `POSTGRES_HOST_PORT=5432`.
 - Acesso por JDBC na entrevista: `jdbc:postgresql://localhost:${POSTGRES_HOST_PORT}/${POSTGRES_DB}`, com o usuário e a senha do `.env`.
 
@@ -474,6 +480,6 @@ As rotas do front também ficam em português (`/`, `/entregas`, `/requisicoes`)
 ## Ordem geral de execução
 
 1. **Base:** `.env` e `.env.example` completos, `docker-compose.yml` com `db` e `api` (2.5.1 e 1.7.1).
-2. **Banco:** tabelas e repositórios (2.5.2 e 2.5.3).
+2. **Banco:** tabelas e funções de acesso nos models (2.5.2 e 2.5.3).
 3. **API:** cliente externo, sincronização e endpoints (1.7.3 a 1.7.8). Ao final, a primeira sincronização roda: cerca de 1 min para a carga inicial das entregas e cerca de 45 min para a fila de histórico.
 4. **Front:** do 3.5.1 ao 3.5.7, com o `front` (nginx) entrando no compose no 3.5.2.
