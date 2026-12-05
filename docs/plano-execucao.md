@@ -17,6 +17,22 @@ Exemplos:
 
 Como os nomes de dados são os da API externa em todo o caminho (API externa → banco → nossa API → front), não há camada de tradução de campos.
 
+### Qualidade do código Python (`rotacerta-console/`)
+
+| Ferramenta | Configuração (no `pyproject.toml`) |
+|---|---|
+| Ruff (lint e formatação) | `line-length = 100`, `target-version = "py313"`. Regras `E`, `W`, `F`, `I`, `UP`, `B`, `SIM`, `C4`, `N`, `RUF`, `ASYNC`, `DTZ`, `T20`, `ERA` e `FAST` |
+| Mypy | `strict = true`, com o plugin `pydantic.mypy` |
+
+- As ferramentas ficam no grupo `dev` (`uv add --dev ruff mypy`) e não entram na imagem Docker, que usa `--no-dev`.
+- **Todo passo da execução termina com zero erros** em `uv run ruff format --check`, `uv run ruff check` e `uv run mypy`. Não há pre-commit nem CI.
+- As regras que mais pesam aqui:
+  - `ASYNC`: nada bloqueante dentro das tarefas do event loop;
+  - `DTZ`: datas sempre com fuso;
+  - `T20`: sem `print`, só o logger;
+  - `ERA`: sem código comentado.
+- A arquitetura é MVC simples (ver 1.1).
+
 ---
 
 Painel de consulta das entregas da **Atacadista Vasconcelos Ltda.** A nossa API varre a API do portal RotaCerta, grava tudo num banco próprio e serve o front. O front conhece apenas a nossa API.
@@ -54,35 +70,55 @@ rotacerta/
 - Projeto `uv` com Python 3.13 e pacote `rotacerta_console` em `src/`.
 - Dependências no `pyproject.toml`:
   - `fastapi[standard]`, que já traz o `uvicorn` e o `httpx`;
-  - mais `sqlalchemy` (o Core serve de query builder), `asyncpg`, `pydantic-settings` e `rich`, adicionados com `uv add`.
+  - mais `sqlalchemy` (o Core serve de query builder), `asyncpg`, `pydantic-settings` e `rich`, adicionados com `uv add`;
+  - no grupo `dev`, `ruff` e `mypy` (ver os padrões de qualidade no topo).
 - O uvicorn roda com **um único worker**, para que só exista um conjunto de tarefas de sincronização.
+- Arquitetura **MVC simples**: models, views e controllers, mais uma pasta `services/` para o que fica fora do MVC.
 
 ```
 rotacerta-console/
-├── Dockerfile               # imagem do uv, `uv sync --frozen` e uvicorn rotacerta_console.main:app
+├── Dockerfile                     # python:3.13-slim + uv, `uv sync --frozen --no-dev`, uvicorn com 1 worker
 ├── pyproject.toml · uv.lock · .python-version
 └── src/rotacerta_console/
-    ├── main.py              # app, lifespan (sobe e para a sincronização), middleware de log, routers
-    ├── config.py            # Settings lidas do .env
-    ├── logger.py            # rich: log por request recebida e por chamada externa
-    ├── database.py          # engine async e sessão
-    ├── clients/
-    │   └── rotacerta.py     # único ponto que fala com a API externa (ver 1.2)
-    ├── sync/
-    │   ├── orchestrator.py  # sobe e derruba as tarefas e guarda o estado exposto em /api/sincronizacao
-    │   ├── backfill.py      # carga inicial: das entregas mais antigas até T0, roda uma vez
-    │   ├── monitor.py       # monitoramento: alterações a partir de T0, a cada 30s
-    │   ├── history.py       # fila de histórico (detalhes) com prioridade sob demanda
-    │   └── summary.py       # cópia do /v2/painel/resumo a cada ciclo do monitoramento
-    ├── repositories/        # um módulo por tabela (ver 2.2)
-    ├── routers/             # um módulo por grupo de rotas (ver 1.4)
-    ├── schemas/             # Pydantic: JSON da API externa e respostas da nossa API (mesmos nomes de campos)
-    └── models/              # tabelas (seção 2.0)
+    ├── main.py                    # app, lifespan, middleware de log, handler de ApiError, include_router
+    ├── config.py                  # Settings lidas do .env
+    ├── logger.py                  # rich: log por request recebida e por chamada externa
+    ├── database.py                # engine async e conexão
+    ├── models/                    # M: tabela + funções de leitura e gravação (seção 2.0)
+    │   ├── metadata.py
+    │   ├── addresses.py · deliveries.py · occurrences.py
+    │   └── summaries.py · external_requests.py · sync_state.py
+    ├── views/                     # V: schemas Pydantic de entrada e saída da nossa API
+    │   ├── deliveries.py · occurrences.py · summary.py
+    │   └── sync.py · external_requests.py · errors.py
+    ├── controllers/               # C: um APIRouter por grupo de rotas (ver 1.4)
+    │   ├── deliveries.py          # /entregas e /entregas/{codigo_rastreio}/ocorrencias
+    │   ├── dashboard.py           # /painel/resumo
+    │   ├── sync.py                # /sincronizacao
+    │   ├── external_requests.py   # /requisicoes e /metricas
+    │   └── errors.py              # ApiError
+    └── services/                  # fora do MVC
+        ├── rotacerta/
+        │   ├── client.py          # único ponto que fala com a API externa (ver 1.2)
+        │   └── schemas.py         # Pydantic do JSON externo
+        └── sync/                  # tarefas em segundo plano (ver 1.3)
+            ├── orchestrator.py    # sobe e derruba as tarefas e guarda o estado exposto em /api/sincronizacao
+            ├── backfill.py        # carga inicial: das entregas mais antigas até T0, roda uma vez
+            ├── monitor.py         # monitoramento: alterações a partir de T0, a cada 30s
+            ├── history.py         # fila de histórico (detalhes) com prioridade sob demanda
+            └── summary.py         # cópia do /v2/painel/resumo a cada ciclo do monitoramento
 ```
 
-Camadas: `routers` → `repositories` para leitura e CRUD. `sync` → `clients` + `repositories` para a sincronização.
+| Camada | Faz | Não faz |
+|---|---|---|
+| **Model** (`models/`) | Define a `Table` e as funções que leem e gravam nela: upserts, listagem com filtros e CRUD. Devolve linhas, ou `None` quando não encontra | Conhecer HTTP, as views ou a API externa |
+| **View** (`views/`) | Schemas Pydantic do JSON de entrada e saída: `DeliveryOut`, `DeliveryPage`, `DeliveryCreate`, `ErrorOut`… | Ter lógica além da validação |
+| **Controller** (`controllers/`) | `APIRouter`: lê os parâmetros (`Annotated[..., Query()]`), chama models ou services e devolve views. Erros sobem como `ApiError(status, erro, mensagem)`, que o handler do `main.py` converte em `{"erro", "mensagem"}` | Escrever SQL ou chamar a API externa |
+| **Service** (`services/`) | Cliente da API externa e tarefas de sincronização. Grava pelos models | Importar controllers ou views |
 
-### 1.2 Cliente da API externa (`clients/rotacerta.py`)
+Sentido das dependências: controllers → views, models e services; services → models; models → só `database` e `metadata`. Nenhuma camada importa a de cima.
+
+### 1.2 Cliente da API externa (`services/rotacerta/`)
 
 Implementa o que a sondagem mediu (ver [relatório](relatorio-sondagem.md#10-impacto-no-plano)).
 
@@ -97,9 +133,9 @@ Implementa o que a sondagem mediu (ver [relatório](relatorio-sondagem.md#10-imp
 | Falhas intermitentes | Em 500, 502, 503, timeout ou erro de rede: até `RC_MAX_ATTEMPTS=3` tentativas, esperando 1 s e depois 2 s. O 502 vem em HTML: não tentar ler como JSON |
 | Erros sem nova tentativa | `400 cliente_nao_suportado` ou `401 credenciais_invalidas`: erro de configuração. Registra no log e as tarefas aguardam 60 s antes de tentar de novo. `400 parametro_invalido`: bug nosso, apenas registra no log |
 | Registro | **Cada tentativa** vira uma linha em `requisicoes_externas` (`rota`, `metodo`, `status`, `duracao_ms`, `sucesso`, `erro`, `tentativa`) e uma linha no log do terminal. `sucesso` = status 2xx |
-| Nomes | Os schemas Pydantic validam o JSON externo sem renomear campos. O resumo é gravado como chega |
+| Nomes | Os schemas de `services/rotacerta/schemas.py` validam o JSON externo sem renomear campos. O resumo é gravado como chega |
 
-### 1.3 Sincronização (`sync/`)
+### 1.3 Sincronização (`services/sync/`)
 
 **Execução.** As três tarefas (carga inicial, monitoramento e fila de histórico) são `asyncio.Task` criadas no `lifespan`:
 - rodam no mesmo event loop do uvicorn, sem threads nem processo separado;
@@ -198,12 +234,12 @@ Os logs são em português.
 
 | Passo | Entrega | Como verificar |
 |---|---|---|
-| 1.7.1 | Esqueleto: Dockerfile com uv, dependências no `pyproject.toml`, `config`, `logger`, `main` e o banco no compose | `docker compose up api` sobe e `/api/docs` abre |
-| 1.7.2 | Tabelas e repositórios (depende da seção 2.0) | Tabelas criadas na subida |
+| 1.7.1 | Esqueleto: Dockerfile com uv, dependências e configuração do Ruff e do Mypy no `pyproject.toml`, `config`, `logger`, `main` e o banco no compose | `docker compose up api` sobe e `/api/docs` abre |
+| 1.7.2 | Models: tabelas e funções de acesso (depende da seção 2.0) | Tabelas criadas na subida |
 | 1.7.3 | Cliente externo: sessão, limitador, tentativas e registro | Ficar mais de 10 min rodando: renovações sem `sessao_invalida`, nenhum 429 em `requisicoes_externas` |
 | 1.7.4 | Carga inicial, monitoramento e cópia do resumo | `count(*)` de `entregas` igual ao `total` externo; o monitoramento pega as entregas novas em até 30 s |
 | 1.7.5 | Fila de histórico e detalhe sob demanda | Pendentes chegando a 0 em cerca de 45 min; o detalhe aberto ganha o histórico em até 5 s |
-| 1.7.6 | Endpoints de leitura: entregas, resumo e sincronização | Filtros e paginação via `/api/docs` |
+| 1.7.6 | Controllers e views de leitura: entregas, resumo e sincronização | Filtros e paginação via `/api/docs` |
 | 1.7.7 | CRUD de entregas e ocorrências | Edição local sobrevive aos ciclos do monitoramento; 404 do detalhe marca `historico_em` |
 | 1.7.8 | `/requisicoes` e `/metricas` | Totais iguais à contagem de linhas de `requisicoes_externas` |
 
@@ -219,7 +255,7 @@ Tabelas e colunas em português, com os nomes da API externa. No código, as var
 
 ### 2.1 Stack e criação do esquema
 
-- SQLAlchemy 2, só o Core: tabelas definidas como `Table` em `models/`, com o driver `asyncpg`. **Sem ORM e sem Alembic.**
+- SQLAlchemy 2, só o Core: cada arquivo de `models/` define a `Table` e as funções de acesso a ela, com o driver `asyncpg`. **Sem ORM e sem Alembic.**
 - No `lifespan` da API: `CREATE EXTENSION IF NOT EXISTS unaccent` e `metadata.create_all`, que cria só o que ainda não existe.
 - Para mudar o esquema: `docker compose down -v` apaga o volume, e a próxima subida recria as tabelas. A sincronização refaz a carga sozinha.
 - Imagem `postgres:15`, porque o PostGIS não tem uso aqui.
@@ -342,7 +378,7 @@ db:
 |---|---|---|
 | 2.5.1 | Serviço `db` no compose e variáveis no `.env` e no `.env.example` | `docker compose up db` fica saudável e a conexão JDBC abre |
 | 2.5.2 | `models/` e criação das tabelas no lifespan | Tabelas e `unaccent` criadas na subida; subir de novo não altera nada |
-| 2.5.3 | Repositórios: upserts, listagem com filtros, resumo, requisições e cursores | Repetir o upsert não duplica nada; um dado mais antigo não sobrescreve um mais novo |
+| 2.5.3 | Funções de acesso nos models: upserts, listagem com filtros, resumo, requisições e cursores | Repetir o upsert não duplica nada; um dado mais antigo não sobrescreve um mais novo |
 
 ---
 
@@ -426,7 +462,7 @@ As rotas do front também ficam em português (`/`, `/entregas`, `/requisicoes`)
 | Passo | Entrega | Como verificar |
 |---|---|---|
 | 3.5.1 | Projeto Vite + Tailwind + shadcn + libs, com layout e rotas | `npm run dev` mostra as 3 páginas vazias |
-| 3.5.2 | Dockerfile, nginx, certificado e proxy do `/api` | `https://localhost` abre o front e `/api/docs` abre o Swagger; só a 443 (e a 5432) publicadas |
+| 3.5.2 | Dockerfile, nginx, certificado e proxy do `/api`; tirar do compose a porta `127.0.0.1:8000` da API, publicada até aqui só para desenvolvimento | `https://localhost` abre o front e `/api/docs` abre o Swagger; só a 443 (e a 5432) publicadas |
 | 3.5.3 | `src/api` (cliente e tipos), React Query e `FiltersContext` | As chamadas aparecem no log da API |
 | 3.5.4 | Cabeçalho com status da sincronização e botão Atualizar | Na primeira subida, o progresso do histórico avança |
 | 3.5.5 | Entregas: tabela, filtros, paginação e drawer | Os filtros sobrevivem à ida ao Painel e à volta |

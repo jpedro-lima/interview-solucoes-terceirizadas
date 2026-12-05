@@ -24,7 +24,7 @@ RAIZ="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${1:-$RAIZ/.env}"
 [[ -f "$ENV_FILE" ]] || { echo "Arquivo .env não encontrado: $ENV_FILE" >&2; exit 1; }
 set -a; source "$ENV_FILE"; set +a
-: "${RC_BASE_URL:?defina no .env}" "${RC_LOGIN:?defina no .env}" "${RC_SENHA:?defina no .env}"
+: "${RC_BASE_URL:?defina no .env}" "${RC_LOGIN:?defina no .env}" "${RC_PASSWORD:?defina no .env}"
 RC_CLIENT="${RC_CLIENT:-portal-web/3.4.1}"
 
 API="$RC_BASE_URL/api/_"
@@ -84,7 +84,7 @@ api_get() {
 resumo_com() { req "$1" -G "$API/v2/painel/resumo" -H 'accept: application/json' "${@:2}"; }
 renovar()    { req "$1" -X POST "$API/auth/renovar" "${@:2}"; }
 
-corpo_login() { jq -nc --arg l "$RC_LOGIN" --arg s "${1:-$RC_SENHA}" '{login: $l, senha: $s}'; }
+corpo_login() { jq -nc --arg l "$RC_LOGIN" --arg s "${1:-$RC_PASSWORD}" '{login: $l, senha: $s}'; }
 login() {
   req "POST /auth/sessao" -X POST "$API/auth/sessao" -H 'content-type: application/json' \
       -H "x-rc-client: $RC_CLIENT" -c "$JAR" --data "$(corpo_login)"
