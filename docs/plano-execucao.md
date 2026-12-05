@@ -11,9 +11,9 @@ rotacerta/
 ├── api/                  # FastAPI (seção 1.0)
 ├── front/                # React + Vite + shadcn/ui (seção 3.0)
 ├── docs/                 # análise, sondagem, relatório e este plano
-├── docker-compose.yml    # api, db (postgis/postgis:15-3.3) e front
+├── docker-compose.yml    # api, db (postgres:15) e front
 ├── .env                  # fora do git
-└── .env-example
+└── .env.example
 ```
 
 | Decisão | Motivo |
@@ -133,7 +133,7 @@ O formato de erro é o mesmo da API externa: `{"erro": "<codigo>", "mensagem": "
 | `GET /painel/resumo` | A cópia mais recente do resumo, com `sincronizado_em`. Se ainda não houver cópia, devolve tudo zerado e `sincronizado_em: null`. |
 | `GET /sincronizacao` | Estado da sincronização (ver 1.3). |
 | `POST /sincronizacao` | Dispara um ciclo do ponteiro B na hora. Se já houver um rodando, devolve 202 sem iniciar outro. |
-| `GET /requisicoes` | Log das chamadas à API externa, da mais recente para a mais antiga, com paginação. Filtros: `sucesso`, `endpoint`, `status`, `desde`. |
+| `GET /requisicoes` | Log das chamadas à API externa, da mais recente para a mais antiga, com paginação. Filtros: `sucesso`, `tarefa`, `rota`, `status`, `desde`. |
 | `GET /metricas` | `{total, sucesso, falha}` no geral e por endpoint, calculados por SQL sobre `requisicoes_externas`. |
 
 Os filtros de `GET /entregas` seguem a API externa com duas diferenças:
@@ -159,7 +159,7 @@ Os filtros de `GET /entregas` seguem a API externa com duas diferenças:
 | `SYNC_MARGEM_SEGUNDOS` | 120 | Margem do `atualizado_desde` do ponteiro B |
 | `SYNC_ESPERA_SOB_DEMANDA_SEGUNDOS` | 5 | Espera do detalhe sob demanda |
 | `CORS_ORIGENS` | `http://localhost:5173` | Origens liberadas para o front |
-| `POSTGRES_*` | (seção 2.0) | Conexão com o banco |
+| `POSTGRES_*` | (seção 2.4) | Conexão com o banco |
 
 ### 1.7 Ordem de implementação
 
@@ -178,18 +178,136 @@ Sondagem da API externa: concluída ([relatório](relatorio-sondagem.md)).
 
 ---
 
-## 2.0 Banco de dados
+## 2.0 Banco de dados (PostgreSQL 15)
 
-*A definir na próxima etapa.* Pontos em aberto:
-- ORM ou só o Core;
-- migrações (Alembic ou `create_all`/SQL de init);
-- tabelas `entregas`, `enderecos` (com `nome` aceitando nulo) e `ocorrencias`, e a chave que evita ocorrências duplicadas;
-- cópia do resumo (JSONB ou tabelas normalizadas);
-- `requisicoes_externas` e cursores da sincronização;
-- índices para a busca e os filtros;
-- serviço `db` no compose com as variáveis do `.env`.
+Princípio: o nosso CRUD valida a entrada com rigor (Pydantic), e o banco aceita o que a sincronização trouxer. Assim, um campo inesperado da API externa não quebra a sincronização. Os tamanhos das colunas vêm do [perfil medido na sondagem](relatorio-sondagem.md#8-perfil-dos-campos-1605-entregas).
 
-Tipos medidos para os campos: [relatório, seção 8](relatorio-sondagem.md#8-perfil-dos-campos-1605-entregas).
+### 2.1 Stack e criação do esquema
+
+- SQLAlchemy 2, só o Core: tabelas definidas como `Table` em `app/models/`, com o driver `asyncpg`. **Sem ORM e sem Alembic.**
+- No `lifespan` da API: `CREATE EXTENSION IF NOT EXISTS unaccent` e `metadata.create_all`, que cria só o que ainda não existe.
+- Para mudar o esquema: `docker compose down -v` apaga o volume, e a próxima subida recria as tabelas. A sincronização refaz a carga sozinha.
+- Imagem `postgres:15`, porque o PostGIS não tem uso aqui.
+
+### 2.2 Tabelas
+
+```sql
+CREATE TABLE enderecos (
+  id      serial PRIMARY KEY,
+  nome    varchar(120),                    -- nulo nas origens (centros de distribuição)
+  cidade  varchar(80) NOT NULL,
+  uf      char(2)     NOT NULL,
+  UNIQUE NULLS NOT DISTINCT (nome, cidade, uf)
+);
+
+CREATE TABLE entregas (
+  codigo_rastreio  varchar(20) PRIMARY KEY,
+  nota_fiscal      varchar(20),
+  pedido_cliente   varchar(30),
+  destinatario_id  int NOT NULL REFERENCES enderecos,
+  origem_id        int NOT NULL REFERENCES enderecos,
+  peso_kg          numeric(10,2),
+  volumes          int,
+  valor_mercadoria numeric(12,2),
+  valor_frete      numeric(12,2),
+  status           varchar(30) NOT NULL,
+  previsao_entrega date,
+  entregue_em      timestamptz,
+  criado_em        timestamptz NOT NULL,
+  atualizado_em    timestamptz NOT NULL,
+  historico_em     timestamptz               -- atualizado_em do último detalhe sincronizado; NULL = histórico pendente
+);
+CREATE INDEX ON entregas (atualizado_em);
+CREATE INDEX ON entregas (criado_em);
+CREATE INDEX ON entregas (status);
+
+CREATE TABLE ocorrencias (
+  id              bigserial PRIMARY KEY,
+  codigo_rastreio varchar(20) NOT NULL REFERENCES entregas ON DELETE CASCADE,
+  tipo            varchar(40) NOT NULL,
+  descricao       varchar(200),
+  local           varchar(100),
+  ocorrido_em     timestamptz NOT NULL,
+  UNIQUE (codigo_rastreio, tipo, ocorrido_em)
+);
+CREATE INDEX ON ocorrencias (codigo_rastreio, ocorrido_em DESC);
+
+CREATE TABLE resumos (                     -- linha única: a cópia mais recente do /v2/painel/resumo
+  id              smallint PRIMARY KEY CHECK (id = 1),
+  sincronizado_em timestamptz NOT NULL,
+  dados           jsonb NOT NULL
+);
+
+CREATE TABLE requisicoes_externas (
+  id          bigserial PRIMARY KEY,
+  criado_em   timestamptz NOT NULL DEFAULT now(),
+  tarefa      varchar(20)  NOT NULL,       -- ponteiro_a | ponteiro_b | historico | sob_demanda | resumo | sessao
+  metodo      varchar(8)   NOT NULL,
+  rota        varchar(100) NOT NULL,       -- sem o código, ex.: /v2/entregas/{codigo}
+  url         varchar(500) NOT NULL,       -- caminho + query string
+  status      smallint     NOT NULL,       -- 0 = timeout ou erro de rede
+  sucesso     boolean      NOT NULL,       -- status 2xx
+  tentativa   smallint     NOT NULL,
+  duracao_ms  int          NOT NULL,
+  erro        varchar(200)                 -- campo "erro" da resposta ou nome da exceção
+);
+CREATE INDEX ON requisicoes_externas (criado_em DESC);
+
+CREATE TABLE sincronizacao (               -- linha única: cursores dos ponteiros (ver 1.3)
+  id                smallint PRIMARY KEY CHECK (id = 1),
+  t0                timestamptz NOT NULL,
+  cursor_a          timestamptz,
+  a_concluido       boolean NOT NULL DEFAULT false,
+  cursor_b          timestamptz,
+  ultimo_ciclo_b_em timestamptz
+);
+```
+
+### 2.3 Regras de gravação e leitura
+
+- **Decisão:** `status` e `tipo` são texto livre no banco, sem enum nem CHECK. Os valores conhecidos são validados só no CRUD.
+- **Endereço.** `INSERT … ON CONFLICT (nome, cidade, uf) DO UPDATE SET cidade = EXCLUDED.cidade RETURNING id` devolve o id da linha que já existe. As linhas de endereço nunca são editadas nem apagadas, porque várias entregas podem usar a mesma.
+- **Entrega.** O upsert é `INSERT … ON CONFLICT (codigo_rastreio) DO UPDATE SET … WHERE entregas.atualizado_em < EXCLUDED.atualizado_em`. O retorno indica o que aconteceu:
+  - `RETURNING (xmax = 0) AS inserida` separa as entregas novas das atualizadas;
+  - se nenhuma linha voltar, a entrega já estava em dia.
+- **Ocorrência.** `INSERT … ON CONFLICT DO NOTHING`. A `ultima_ocorrencia` da listagem e o histórico do detalhe passam pelo mesmo caminho.
+- **`ultima_ocorrencia` na leitura.** Calculada com `LEFT JOIN LATERAL (… ORDER BY ocorrido_em DESC LIMIT 1)`, sem coluna própria.
+- **Exclusão.** Excluir uma entrega apaga as ocorrências dela (`CASCADE`); os endereços ficam.
+- **Busca.** `unaccent(coluna) ILIKE unaccent('%termo%')` no código, na nota fiscal, no pedido, no nome do destinatário e nas cidades de destino e de origem. Não há índice trigram, porque são cerca de 2 mil entregas.
+- **Formatos.** Datas em `timestamptz`, devolvidas pela API no fuso `-03:00`, como na API externa. Valores `numeric` saem como número no JSON.
+- **Retenção.** `requisicoes_externas` nunca é limpa; no máximo, cerca de 55 mil linhas por dia.
+
+### 2.4 Docker e `.env`
+
+```yaml
+db:
+  image: postgres:15
+  environment:
+    - POSTGRES_USER=${POSTGRES_USER}
+    - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    - POSTGRES_DB=${POSTGRES_DB}
+  ports:
+    - "${POSTGRES_PORTA_HOST}:5432"
+  volumes:
+    - db-data:/var/lib/postgresql/data
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+    interval: 5s
+    timeout: 3s
+    retries: 5
+```
+
+- A API só sobe depois que o banco estiver saudável (`depends_on: db: condition: service_healthy`). Ela conecta em `postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}`.
+- Variáveis: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST=db` e `POSTGRES_PORTA_HOST=5432`.
+- Acesso por JDBC na entrevista: `jdbc:postgresql://localhost:${POSTGRES_PORTA_HOST}/${POSTGRES_DB}`, com o usuário e a senha do `.env`.
+
+### 2.5 Ordem de implementação
+
+| Passo | Entrega | Como verificar |
+|---|---|---|
+| 2.5.1 | Serviço `db` no compose e variáveis no `.env` e no `.env.example` | `docker compose up db` fica saudável e a conexão JDBC abre |
+| 2.5.2 | `app/models/` e criação das tabelas no lifespan | Tabelas e `unaccent` criadas na subida; subir de novo não altera nada |
+| 2.5.3 | Repositórios: upserts, listagem com filtros, resumo, requisições e cursores | Repetir o upsert não duplica nada; um dado mais antigo não sobrescreve um mais novo |
 
 ## 3.0 Front (`front/`)
 
