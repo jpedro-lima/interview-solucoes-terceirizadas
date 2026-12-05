@@ -11,7 +11,8 @@ rotacerta/
 ├── api/                  # FastAPI (seção 1.0)
 ├── front/                # React + Vite + shadcn/ui (seção 3.0)
 ├── docs/                 # análise, sondagem, relatório e este plano
-├── docker-compose.yml    # api, db (postgres:15) e front
+├── cert/                 # certificado autoassinado do nginx, gerado na subida (fora do git)
+├── docker-compose.yml    # api, db (postgres:15) e front (nginx)
 ├── .env                  # fora do git
 └── .env.example
 ```
@@ -23,6 +24,7 @@ rotacerta/
 | O front lê apenas o nosso banco | Se a API externa falhar, o front continua funcionando com os últimos dados. Os únicos erros que o front vê são os nossos |
 | Cada entrega aparece uma única vez, e a atualização mais recente prevalece | O upsert usa `codigo_rastreio` e só sobrescreve quando o `atualizado_em` recebido é maior que o salvo |
 | Indicadores vêm do `/v2/painel/resumo` externo | A cada ciclo gravamos uma cópia do resumo e servimos a mais recente. Não calculamos indicadores por SQL |
+| Acesso só por HTTPS, na porta 443 | O nginx serve o front e repassa `/api` para a API, então tudo fica na mesma origem e dispensa CORS. A API não expõe porta. O banco expõe a 5432 só para o acesso por JDBC |
 
 ---
 
@@ -37,7 +39,7 @@ api/
 ├── Dockerfile
 ├── requirements.txt
 └── app/
-    ├── main.py              # app, lifespan (sobe e para a sincronização), CORS, middleware de log, routers
+    ├── main.py              # app, lifespan (sobe e para a sincronização), middleware de log, routers
     ├── config.py            # Settings lidas do .env
     ├── logger.py            # rich: log por request recebida e por chamada externa
     ├── database.py          # engine async e sessão
@@ -120,7 +122,7 @@ B (recentes):                                       │◄── a cada 30s, a p
 
 ### 1.4 Endpoints da nossa API (prefixo `/api`)
 
-O formato de erro é o mesmo da API externa: `{"erro": "<codigo>", "mensagem": "<texto>"}`. A documentação interativa fica em `/docs`.
+O formato de erro é o mesmo da API externa: `{"erro": "<codigo>", "mensagem": "<texto>"}`. A documentação interativa (Swagger) fica em `/api/docs`, ou seja, `https://localhost/api/docs`, configurada com `docs_url` e `openapi_url` sob o prefixo `/api`. O CRUD é feito por ela.
 
 | Método e rota | O que faz |
 |---|---|
@@ -158,14 +160,13 @@ Os filtros de `GET /entregas` seguem a API externa com duas diferenças:
 | `SYNC_INTERVALO_SEGUNDOS` | 30 | Intervalo do ponteiro B |
 | `SYNC_MARGEM_SEGUNDOS` | 120 | Margem do `atualizado_desde` do ponteiro B |
 | `SYNC_ESPERA_SOB_DEMANDA_SEGUNDOS` | 5 | Espera do detalhe sob demanda |
-| `CORS_ORIGENS` | `http://localhost:5173` | Origens liberadas para o front |
 | `POSTGRES_*` | (seção 2.4) | Conexão com o banco |
 
 ### 1.7 Ordem de implementação
 
 | Passo | Entrega | Como verificar |
 |---|---|---|
-| 1.7.1 | Esqueleto: Dockerfile, requirements, `config`, `logger`, `main` e o banco no compose | `docker compose up api` sobe e `/docs` abre |
+| 1.7.1 | Esqueleto: Dockerfile, requirements, `config`, `logger`, `main` e o banco no compose | `docker compose up api` sobe e `/api/docs` abre |
 | 1.7.2 | Tabelas e repositórios (depende da seção 2.0) | Tabelas criadas na subida |
 | 1.7.3 | Cliente externo: sessão, limitador, tentativas e registro | Ficar mais de 10 min rodando: renovações sem `sessao_invalida`, nenhum 429 em `requisicoes_externas` |
 | 1.7.4 | Ponteiros A e B e cópia do resumo | `count(entregas)` igual ao `total` externo; B pega as entregas novas em até 30 s |
@@ -311,9 +312,94 @@ db:
 
 ## 3.0 Front (`front/`)
 
-*A definir na etapa seguinte.* Pontos em aberto:
-- páginas: sem login, ficam a home e as entregas; falta decidir sobre telas de CRUD e do log de requisições;
-- componentes shadcn/ui;
-- filtros com select e calendário, sendo a busca o único campo livre;
-- polling de 30 s (resumo + 8 entregas atualizadas recentemente) e botão de atualizar;
-- como o front é servido no Docker (servidor de desenvolvimento do Vite ou build com nginx) e o acesso à API (proxy ou CORS).
+### 3.1 Stack e estrutura
+
+- Projeto criado com Vite (`npm create vite@latest front -- --template react-ts`), em **TypeScript**.
+- shadcn/ui (Tailwind, Radix, ícones lucide) e mais quatro libs: `react-router`, `@tanstack/react-query`, `recharts` (base dos gráficos do shadcn) e `date-fns` (formatação em pt-BR).
+- **Dados da API:** React Query cuida do cache e do polling de 30 s.
+- **Filtros:** um Context puro do React (`FiltrosProvider` no `App`). Os filtros de Entregas e de Requisições persistem ao navegar entre as páginas; recarregar o navegador volta ao padrão.
+
+```
+front/
+├── Dockerfile            # node:20-alpine (build) → nginx:alpine
+├── nginx.conf            # HTTPS na 443, entrega a SPA e repassa /api para api:8000
+├── package.json · vite.config.ts · tsconfig.json · components.json (shadcn)
+└── src/
+    ├── api/              # cliente fetch, uma função por recurso, tipos das respostas
+    ├── components/       # ui/ (gerados pelo shadcn) + componentes do domínio
+    ├── context/          # FiltrosContext
+    ├── pages/            # PainelPage, EntregasPage, RequisicoesPage
+    ├── lib/              # formatação (data, moeda, peso), rótulos dos status, utils
+    ├── App.tsx           # providers, layout e rotas
+    └── main.tsx
+```
+
+### 3.2 Docker, nginx e HTTPS
+
+- **Imagem:** build em dois estágios; o `npm run build` roda com Node e o resultado vai para o nginx.
+- **nginx:**
+  - escuta só na **443 com SSL**, publicada como `${FRONT_PORTA_HOST:-443}:443`;
+  - entrega a SPA, devolvendo o `index.html` para qualquer rota;
+  - repassa `/api/` para `http://api:8000`.
+- **Certificado autoassinado** na pasta `cert/` da raiz, montada no nginx:
+  - se `cert/rotacerta.crt` e `cert/rotacerta.key` não existirem, o container os gera na subida com `openssl` (CN e SAN `localhost`, validade de 365 dias);
+  - os arquivos ficam fora do git.
+- **Acesso:** `https://localhost` para o front e `https://localhost/api/docs` para o Swagger. O navegador avisa sobre o certificado autoassinado.
+- **Desenvolvimento local (opcional):** `npm run dev` com o proxy do Vite apontando `/api` para `https://localhost` (`secure: false`), usando a API que roda no Docker.
+
+### 3.3 Páginas
+
+**Layout geral.**
+- O cabeçalho tem a navegação (Painel, Entregas, Requisições).
+- Também mostra o status da sincronização, vindo de `GET /api/sincronizacao`: "Dados de HH:mm" e, durante a carga inicial, "Histórico X/Y".
+- O botão **Atualizar** chama `POST /api/sincronizacao` e invalida as queries.
+
+**Painel (`/`).** Polling a cada 30 s de `GET /api/painel/resumo` e de `GET /api/entregas?ordenar=-atualizado_em&por_pagina=8`. Blocos:
+- indicadores: entregues hoje, pontualidade, em trânsito, atrasadas e tempo médio;
+- entregas por status; clicar num status preenche o filtro e abre Entregas;
+- criadas × entregues nos últimos 14 dias;
+- em trânsito por UF;
+- "Atualizadas recentemente" (8 linhas), que abre o drawer de detalhe ao clicar.
+
+**Tipo de gráfico, cores e posicionamento de cada bloco serão definidos durante a execução.**
+
+**Entregas (`/entregas`).**
+- **Tabela:** 20 linhas por página. Colunas: código, nota fiscal, destinatário, destino, status, previsão e atualizado em.
+- **Filtros (no Context):** busca, o único campo livre, aplicada com Enter; status e UF em select; "atualizado desde" num calendário (incluir ou não a hora fica para a execução); ordenação em select.
+- **Atualização:** paginação e polling a cada 30 s.
+- **Detalhe:** clicar numa linha abre um drawer que busca `GET /api/entregas/{codigo}` e mostra todos os campos e a linha do tempo das ocorrências.
+
+**Requisições (`/requisicoes`).**
+- `GET /api/metricas`: cards com total, sucesso, falha e % de falha, e uma tabela por endpoint.
+- `GET /api/requisicoes`: o log paginado, com filtros por sucesso, tarefa e status (no Context).
+
+**Sem telas de CRUD.** Criar, editar e excluir é pelo Swagger em `/api/docs`.
+
+### 3.4 Convenções visuais
+
+- Tema padrão do shadcn, **só claro**; os temas serão trocados depois.
+- Formato pt-BR: datas `dd/MM/yyyy HH:mm`, moeda `R$` e peso em `kg`.
+- Rótulos de status iguais aos do portal: Aguardando coleta, Coletada, Em transferência, Saiu para entrega, Entregue, Com ocorrência, Devolvida, Cancelada.
+- Erros da nossa API aparecem como notificação (toast do shadcn, `sonner`).
+- Os componentes do domínio (selo de status, drawer, linha do tempo, filtros, paginação, cards e gráficos) terão os detalhes definidos durante a execução.
+
+### 3.5 Ordem de implementação
+
+| Passo | Entrega | Como verificar |
+|---|---|---|
+| 3.5.1 | Projeto Vite + Tailwind + shadcn + libs, com layout e rotas | `npm run dev` mostra as 3 páginas vazias |
+| 3.5.2 | Dockerfile, nginx, certificado e proxy do `/api` | `https://localhost` abre o front e `/api/docs` abre o Swagger; só a 443 (e a 5432) publicadas |
+| 3.5.3 | `src/api` (cliente e tipos), React Query e `FiltrosContext` | As chamadas aparecem no log da API |
+| 3.5.4 | Cabeçalho com status da sincronização e botão Atualizar | Durante a carga inicial, o progresso do histórico avança |
+| 3.5.5 | Entregas: tabela, filtros, paginação e drawer | Os filtros sobrevivem à ida ao Painel e à volta |
+| 3.5.6 | Painel | Clicar num status abre Entregas já filtrada |
+| 3.5.7 | Requisições | Os totais batem com os de `/api/metricas` |
+
+---
+
+## Ordem geral de execução
+
+1. **Base:** `.env` e `.env.example` completos, `docker-compose.yml` com `db` e `api` (2.5.1 e 1.7.1).
+2. **Banco:** tabelas e repositórios (2.5.2 e 2.5.3).
+3. **API:** cliente externo, sincronização e endpoints (1.7.3 a 1.7.8). Ao final, a carga inicial roda: cerca de 1 min para as entregas e cerca de 45 min para o histórico.
+4. **Front:** do 3.5.1 ao 3.5.7, com o `front` (nginx) entrando no compose no 3.5.2.
