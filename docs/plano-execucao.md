@@ -103,7 +103,8 @@ rotacerta-console/
         │   ├── client.py          # único ponto que fala com a API externa (ver 1.2)
         │   └── schemas.py         # Pydantic do JSON externo
         └── sync/                  # tarefas em segundo plano (ver 1.3)
-            ├── orchestrator.py    # sobe e derruba as tarefas e guarda o estado exposto em /api/sincronizacao
+            ├── orchestrator.py    # sobe e derruba as tarefas, decide o que fazer com cada falha e guarda o estado de /api/sincronizacao
+            ├── common.py          # gravação das páginas (upsert) e contadores, compartilhados pelas tarefas
             ├── backfill.py        # carga inicial: das entregas mais antigas até T0, roda uma vez
             ├── monitor.py         # monitoramento: alterações a partir de T0, a cada 30s
             ├── history.py         # fila de histórico (detalhes) com prioridade sob demanda
@@ -120,6 +121,7 @@ rotacerta-console/
 - **Sentido das dependências:** controllers → schemas, models e services; services → models; schemas → models só para tipos de domínio (ex.: `SyncTask`, os valores da coluna `tarefa`); models → só `database` e `metadata`. Nenhuma camada importa a de cima.
 - **Services só quando há lógica:** um controller que só lista ou edita chama o model direto, sem um service que apenas repasse a chamada.
 - **Dois tipos de schema:** `schemas/` descreve a nossa API; `services/rotacerta/schemas.py` descreve o JSON da API externa.
+- **Tradução no controller:** os models recebem parâmetros em inglês (`search`, `destination_state`, `updated_since`, `order_by`…). O controller recebe a entrada pelo schema, com os nomes em português da API externa (`busca`, `uf_destino`, `atualizado_desde`, `ordenar`…), e, depois que o Pydantic aceita o contrato, faz a tradução na chamada ao model.
 - **Fuso `BRT` no `config.py`:** `schemas/` (entrada e saída de datas) e `services/` (datas enviadas à API externa) usam o mesmo `-03:00`. Ele fica no `config.py` porque services não importa `schemas/`.
 
 ### 1.2 Cliente da API externa (`services/rotacerta/`)
@@ -135,7 +137,7 @@ Implementa o que a sondagem mediu (ver [relatório](relatorio-sondagem.md#10-imp
 | Fallback | Se a renovação devolver `401 sessao_invalida`, faz um novo login com `RC_LOGIN`/`RC_PASSWORD` |
 | Rate limit | Limitador próprio com `RC_REQUESTS_PER_MINUTE=38`, compartilhado por todas as tarefas. Prioridade: **monitoramento > detalhe sob demanda > fila de histórico** (a carga inicial roda só na primeira subida). Um 429 pausa o limitador pelo `Retry-After`; nunca insistimos, porque cerca de 15 respostas 429 seguidas geram bloqueio de 300 s |
 | Falhas intermitentes | Em 500, 502, 503, timeout ou erro de rede: até `RC_MAX_ATTEMPTS=3` tentativas, esperando 1 s e depois 2 s. O 502 vem em HTML: não tentar ler como JSON |
-| Erros sem nova tentativa | `400 cliente_nao_suportado` ou `401 credenciais_invalidas`: erro de configuração. Registra no log e as tarefas aguardam 60 s antes de tentar de novo. `400 parametro_invalido`: bug nosso, apenas registra no log |
+| Erros sem nova tentativa | `400 cliente_nao_suportado` ou `401 credenciais_invalidas`: erro de configuração, registrado no log. **Na subida**, o `lifespan` faz o login antes de aceitar requisições: erro de configuração aborta a subida e o container para (`restart: on-failure:3`). Se a API externa só estiver fora do ar, a nossa sobe mesmo assim, com um aviso no log. **Com a API rodando**, o cliente só repassa o erro, sem bloqueio próprio (as credenciais só mudam recriando o container), e o orquestrador decide quando travar (ver *Erro de configuração* na 1.3). `400 parametro_invalido`: bug nosso, apenas registra no log |
 | Registro | **Cada tentativa** vira uma linha em `requisicoes_externas` (`rota`, `metodo`, `status`, `duracao_ms`, `sucesso`, `erro`, `tentativa`) e uma linha no log do terminal. `sucesso` = status 2xx |
 | Nomes | Os schemas de `services/rotacerta/schemas.py` validam o JSON externo sem renomear campos. O resumo é gravado como chega |
 
@@ -159,25 +161,28 @@ monitoramento:                                      │◄── a cada 30s, a p
 
 **T0** é o momento da primeira subida, gravado no banco. A carga inicial cobre tudo antes de T0 e o monitoramento cobre tudo a partir de T0. Uma entrega atualizada enquanto a carga inicial ainda roda passa a ter `atualizado_em` posterior a T0, e o monitoramento a pega.
 
-**Carga inicial** (`backfill.py`, das mais antigas até T0). Roda uma única vez e leva cerca de 1 min (33 páginas).
+**Tamanho da página.** Pedimos `por_pagina=50`, mas desde 05/12/2026 a API externa devolve no máximo 20, sem aviso (a sondagem tinha medido 50). Por isso a última página é sempre a que tem `pagina >= total_paginas` na resposta, nunca a que vem com menos itens do que o pedido.
+
+**Carga inicial** (`backfill.py`, das mais antigas até T0). Roda uma única vez e leva cerca de 3 min (cerca de 97 páginas de 20).
 - Pede `GET /v2/entregas?ordenar=atualizado_em&por_pagina=50&atualizado_desde=<carga_inicial_cursor>` sempre na página 1. **Avança por cursor, não pelo número da página**: com paginação por número, uma entrega já lida que fosse atualizada iria para o fim da lista e empurraria uma entrega não lida para uma página já vista, e ela ficaria perdida.
 - Grava as entregas da página e faz `carga_inicial_cursor = atualizado_em do último item`.
 - O filtro inclui o próprio limite, então os itens da fronteira se repetem; o upsert absorve.
-- Se o cursor não avançar (mais de 50 entregas no mesmo segundo), pede a página 2 com o mesmo cursor, e assim por diante.
-- Para quando a página vier vazia ou quando `carga_inicial_cursor >= T0`. Então marca `carga_inicial_concluida`.
+- Se o cursor não avançar (uma página inteira com o mesmo `atualizado_em`), pede a página 2 com o mesmo cursor, e assim por diante.
+- Para quando a página vier vazia, quando for a última (`pagina >= total_paginas`) ou quando `carga_inicial_cursor >= T0`. Então marca `carga_inicial_concluida`.
 
 **Monitoramento** (`monitor.py`, alterações a partir de T0). Roda a cada `SYNC_INTERVAL_SECONDS=30` ou quando chamado por `POST /api/sincronizacao`.
-- Pede `GET /v2/entregas?ordenar=-atualizado_em&por_pagina=50&atualizado_desde=<monitoramento_cursor − SYNC_MARGIN_SECONDS>` e segue as páginas até vir uma com menos de 50 itens. Na primeira execução, `monitoramento_cursor = T0`.
+- Pede `GET /v2/entregas?ordenar=-atualizado_em&por_pagina=50&atualizado_desde=<monitoramento_cursor − SYNC_MARGIN_SECONDS>` e segue as páginas até a última (`pagina >= total_paginas`). Na primeira execução, `monitoramento_cursor = T0`.
 - Grava as entregas. Só no fim de um ciclo completo faz `monitoramento_cursor = maior atualizado_em visto`; se o ciclo falhar no meio, o cursor não avança.
-- No mesmo ciclo, faz `GET /v2/painel/resumo` e grava a cópia (`sincronizado_em` = horário do ciclo).
+- No mesmo ciclo, faz `GET /v2/painel/resumo` e grava a cópia (`sincronizado_em` = horário do ciclo). O resumo roda depois que o cursor é salvo: se ele falhar, as entregas do ciclo continuam valendo.
 - Datas enviadas sempre com offset (`-03:00`).
 
 **Upsert de entregas**, usado pela carga inicial, pelo monitoramento e pela fila de histórico:
 - Insere a entrega se ela não existe. Se existe, só atualiza quando o `atualizado_em` recebido é maior que o salvo.
 - Grava a `ultima_ocorrencia` em `ocorrencias`, sem duplicar. Assim o detalhe já mostra algo antes do histórico completo.
 - Devolve contadores (novas, atualizadas, sem mudança) para o log.
+- **Uma transação curta por entrega.** Com uma transação por página, a carga inicial e o monitoramento gravando ao mesmo tempo travavam os mesmos endereços em ordens diferentes e entravam em deadlock. Como o upsert é idempotente, uma página interrompida é só relida.
 
-**Fila de histórico** (`history.py`). Na primeira subida são cerca de 1.600 detalhes, aproximadamente 45 min a 38 req/min. Depois disso, umas poucas chamadas por minuto.
+**Fila de histórico** (`history.py`). Na primeira subida são cerca de 1.900 detalhes, perto de 55 min a 38 req/min. Depois disso, umas poucas chamadas por minuto.
 - Pendente = `historico_em IS NULL OR historico_em < atualizado_em`.
 - Ordem: primeiro os códigos pedidos sob demanda (fila em memória), depois os pendentes do mais recente para o mais antigo (`atualizado_em DESC`).
 - `GET /v2/entregas/{codigo}` → upsert da entrega → insere as ocorrências que faltam (`ON CONFLICT DO NOTHING`) → `historico_em = atualizado_em` do detalhe.
@@ -186,7 +191,14 @@ monitoramento:                                      │◄── a cada 30s, a p
 
 **Sob demanda.** Se o histórico de uma entrega estiver pendente, `GET /api/entregas/{codigo_rastreio}` a coloca na frente da fila e espera até `SYNC_ON_DEMAND_WAIT_SECONDS=5`. Depois responde com o que estiver no banco, com ou sem o histórico.
 
-**Estado** (`GET /api/sincronizacao`), no formato `{carga_inicial: {cursor, concluida}, monitoramento: {cursor, ultimo_ciclo_em, novas, atualizadas, sem_mudanca}, historico: {pendentes, total}, sincronizado_em, erros_recentes}`. O `sincronizado_em` é o horário do último ciclo do monitoramento bem-sucedido.
+**Erro de configuração com a API rodando** (`orchestrator.py`). Como as credenciais só mudam recriando o container, esse erro não se resolve sozinho:
+- o primeiro `ConfigurationError` de qualquer tarefa pausa **todas** as tarefas por 60 s (`estado: pausada`). Erros que chegam durante a pausa não contam de novo, porque várias tarefas falham juntas;
+- passada a pausa, as tarefas tentam de novo. Uma chamada bem-sucedida zera a contagem;
+- no **3º erro seguido** (cerca de 2 min), a sincronização fica `travada`. As tarefas param, o log mostra um erro mandando corrigir o `.env` e subir a API de novo (`docker compose up -d api`) e `POST /api/sincronizacao` responde `503 sincronizacao_travada`;
+- travada, a nossa API continua servindo o banco: listagem, painel e CRUD funcionam, e o detalhe responde sem esperar o histórico sob demanda;
+- só sai desse estado subindo a API de novo.
+
+**Estado** (`GET /api/sincronizacao`), no formato `{estado: "ativa" | "pausada" | "travada", erro: {erro, mensagem, desde} | null, carga_inicial: {cursor, concluida}, monitoramento: {cursor, ultimo_ciclo_em, novas, atualizadas, sem_mudanca}, historico: {pendentes, total}, sincronizado_em, erros_recentes}`. O `sincronizado_em` é o horário do último ciclo do monitoramento bem-sucedido.
 
 Valores da coluna `tarefa` em `requisicoes_externas`: `carga_inicial`, `monitoramento`, `historico`, `sob_demanda`, `resumo` e `sessao`.
 
@@ -205,7 +217,7 @@ Valores da coluna `tarefa` em `requisicoes_externas`: `carga_inicial`, `monitora
 | `GET` e `POST /entregas/{codigo_rastreio}/ocorrencias`, `DELETE /entregas/{codigo_rastreio}/ocorrencias/{id}` | Ocorrências da entrega. |
 | `GET /painel/resumo` | A cópia mais recente do resumo, como veio da API externa, com `sincronizado_em`. Se ainda não houver cópia, devolve tudo zerado e `sincronizado_em: null`. |
 | `GET /sincronizacao` | Estado da sincronização (ver 1.3). |
-| `POST /sincronizacao` | Dispara um ciclo do monitoramento na hora. Se já houver um rodando, devolve 202 sem iniciar outro. |
+| `POST /sincronizacao` | Dispara um ciclo do monitoramento na hora. Se já houver um rodando, devolve 202 sem iniciar outro. Com a sincronização travada, devolve `503 sincronizacao_travada`, com a causa na `mensagem`. |
 | `GET /requisicoes` | Log das chamadas à API externa, da mais recente para a mais antiga, com paginação (`pagina`, `por_pagina`). Filtros: `sucesso`, `tarefa`, `rota`, `status`, `desde`. |
 | `GET /metricas` | `{total, sucesso, falha, por_rota: [{rota, total, sucesso, falha}]}`, calculado por SQL sobre `requisicoes_externas`. |
 
@@ -241,8 +253,8 @@ Os logs são em português.
 | 1.7.1 | Esqueleto: Dockerfile com uv, dependências e configuração do Ruff e do Mypy no `pyproject.toml`, `config`, `logger`, `main` e o banco no compose | `docker compose up api` sobe e `/api/docs` abre |
 | 1.7.2 | Models: tabelas e funções de acesso (depende da seção 2.0) | Tabelas criadas na subida |
 | 1.7.3 | Cliente externo: sessão, limitador, tentativas e registro | Ficar mais de 10 min rodando: renovações sem `sessao_invalida`, nenhum 429 em `requisicoes_externas` |
-| 1.7.4 | Carga inicial, monitoramento e cópia do resumo | `count(*)` de `entregas` igual ao `total` externo; o monitoramento pega as entregas novas em até 30 s |
-| 1.7.5 | Fila de histórico e detalhe sob demanda | Pendentes chegando a 0 em cerca de 45 min; o detalhe aberto ganha o histórico em até 5 s |
+| 1.7.4 | Carga inicial, monitoramento e cópia do resumo | `count(*)` de `entregas` igual ao `total` externo; o monitoramento pega as entregas novas em até 30 s; simulando `credenciais_invalidas`, as tarefas param no 3º erro seguido, com o erro no log |
+| 1.7.5 | Fila de histórico e detalhe sob demanda | Pendentes chegando a 0 em cerca de 55 min; o detalhe aberto ganha o histórico em até 5 s |
 | 1.7.6 | Controllers e schemas de leitura: entregas, resumo e sincronização | Filtros e paginação via `/api/docs` |
 | 1.7.7 | CRUD de entregas e ocorrências | Edição local sobrevive aos ciclos do monitoramento; 404 do detalhe marca `historico_em` |
 | 1.7.8 | `/requisicoes` e `/metricas` | Totais iguais à contagem de linhas de `requisicoes_externas` |
@@ -375,6 +387,7 @@ db:
 - A API só sobe depois que o banco estiver saudável (`depends_on: db: condition: service_healthy`). Ela conecta em `postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}`.
 - Redes: `database` liga o `db` à `api`, e `rotacerta` liga a `api` ao `front`. O front não enxerga o banco.
 - Até o passo 3.5.2, o serviço `api` também publica `127.0.0.1:8000`, para o Swagger abrir durante o desenvolvimento. Depois disso, a entrada é só pelo nginx.
+- `restart: on-failure:3` na `api`: se a subida falhar (por exemplo, credenciais erradas no `.env`), o Docker tenta de novo no máximo 3 vezes e desiste. Ver a seção 1.2.
 - Variáveis: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST=db` e `POSTGRES_HOST_PORT=5432`.
 - Acesso por JDBC na entrevista: `jdbc:postgresql://localhost:${POSTGRES_HOST_PORT}/${POSTGRES_DB}`, com o usuário e a senha do `.env`.
 
@@ -432,6 +445,7 @@ As rotas do front também ficam em português (`/`, `/entregas`, `/requisicoes`)
 **Layout geral.**
 - O cabeçalho tem a navegação (Painel, Entregas, Requisições).
 - Também mostra o status da sincronização, vindo de `GET /api/sincronizacao`: "Dados de HH:mm" e, enquanto a fila de histórico tiver pendentes, "Histórico X/Y".
+- Com `estado: pausada`, mostra o aviso "Reconectando à API externa". Com `estado: travada`, mostra um alerta vermelho com a `mensagem` do erro e desabilita o botão Atualizar; os dados do banco continuam na tela.
 - O botão **Atualizar** chama `POST /api/sincronizacao` e invalida as queries.
 
 **Painel (`/`).** Polling a cada 30 s de `GET /api/painel/resumo` e de `GET /api/entregas?ordenar=-atualizado_em&por_pagina=8`. Blocos:
@@ -481,5 +495,5 @@ As rotas do front também ficam em português (`/`, `/entregas`, `/requisicoes`)
 
 1. **Base:** `.env` e `.env.example` completos, `docker-compose.yml` com `db` e `api` (2.5.1 e 1.7.1).
 2. **Banco:** tabelas e funções de acesso nos models (2.5.2 e 2.5.3).
-3. **API:** cliente externo, sincronização e endpoints (1.7.3 a 1.7.8). Ao final, a primeira sincronização roda: cerca de 1 min para a carga inicial das entregas e cerca de 45 min para a fila de histórico.
+3. **API:** cliente externo, sincronização e endpoints (1.7.3 a 1.7.8). Ao final, a primeira sincronização roda: cerca de 3 min para a carga inicial das entregas e cerca de 55 min para a fila de histórico.
 4. **Front:** do 3.5.1 ao 3.5.7, com o `front` (nginx) entrando no compose no 3.5.2.

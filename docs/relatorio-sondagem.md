@@ -19,7 +19,7 @@ O script precisa de `bash`, `curl`, `jq` e `column`. Leva cerca de 5 minutos, po
 | Rate limit | **40 requisições a cada 60 s, em janela deslizante, contadas por conta ou IP.** Ignorar umas 15 respostas 429 seguidas causa **bloqueio de 300 s**. | Usar um limitador próprio abaixo de 40/min e sempre respeitar o `Retry-After`. |
 | Falhas intermitentes | De 5% a 14% das respostas são 500, 502 ou 503 aleatórios. **Todas** passaram na primeira nova tentativa. | Tentar de novo, com espera crescente, em qualquer 5xx. |
 | Latência | Cerca de 5% das respostas levam de 6 a 9 s. | Timeout de pelo menos 15 s. |
-| Paginação | `por_pagina` vai até **50**; valores acima são reduzidos para 50 sem aviso. Uma página além do fim devolve 200 com lista vazia. | Varrer com 50 itens por página. |
+| Paginação | `por_pagina` vai até **50**; valores acima são reduzidos para 50 sem aviso. Uma página além do fim devolve 200 com lista vazia. **Atualização em 05/12/2026:** o máximo caiu para **20** (pedidos de 21, 30 ou 50 voltam com `por_pagina: 20`; de 8 a 20 são respeitados), em todas as ordenações. | Pedir o máximo, mas detectar a última página por `pagina >= total_paginas`, nunca pela quantidade de itens. |
 | Completude | A listagem sem filtro traz **todas** as entregas, inclusive as finalizadas. | Basta percorrer as páginas. |
 | Histórico | As ocorrências só vêm no detalhe (`/v2/entregas/{codigo}`). | Fazer 1 chamada por entrega. A carga inicial leva cerca de 45 min (ver [Impacto no plano](#10-impacto-no-plano)). |
 
@@ -86,6 +86,7 @@ O corpo de erro é sempre `{"erro": "<codigo>", "mensagem": "<texto>"}`, com dua
 
 - A soma dos totais dos 8 status é igual ao total sem filtro (1.605 = 1.605): **a listagem inclui as entregas finalizadas.**
 - A entrega mais antiga foi criada em `2026-10-05T01:08:32-03:00`. Novas entregas surgem a cada poucos minutos (1.597 → 1.605 em 15 min), e cerca de 146 entregas são atualizadas a cada 3 h.
+- **Observado em 05/12/2026:** uma entrega pode demorar a aparecer na listagem. Uma criada com `criado_em` 16:29:15 não veio numa consulta das 16:29:43 que cobria esse horário, e só apareceu na das 16:30:13. A margem de `SYNC_MARGIN_SECONDS` do monitoramento cobre esse atraso.
 
 ## 5. Detalhe `GET /v2/entregas/{codigo}`
 
