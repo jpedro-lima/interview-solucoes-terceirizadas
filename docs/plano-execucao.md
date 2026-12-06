@@ -135,11 +135,13 @@ Implementa o que a sondagem mediu (ver [relatório](relatorio-sondagem.md#10-imp
 | Sessão | Login na primeira chamada e token guardado em memória. O cookie `rc_rt` fica no cookie jar do `httpx` |
 | Renovação | Antes do `exp`, quando faltarem menos de 20 s (o token dura 120 s), ou ao receber `401 token_expirado`/`token_invalido`. **Uma renovação por vez, protegida por lock**: reusar um `rc_rt` revoga a sessão |
 | Fallback | Se a renovação devolver `401 sessao_invalida`, faz um novo login com `RC_LOGIN`/`RC_PASSWORD` |
-| Rate limit | Limitador próprio com `RC_REQUESTS_PER_MINUTE=38`, compartilhado por todas as tarefas. Prioridade: **monitoramento > detalhe sob demanda > fila de histórico** (a carga inicial roda só na primeira subida). Um 429 pausa o limitador pelo `Retry-After`; nunca insistimos, porque cerca de 15 respostas 429 seguidas geram bloqueio de 300 s |
+| Rate limit | Limitador próprio com `RC_REQUESTS_PER_MINUTE=38`, compartilhado por todas as tarefas. Prioridade: **monitoramento > detalhe sob demanda > fila de histórico** (a carga inicial roda só na primeira subida). Os envios ficam espaçados em pelo menos 60/38 ≈ 1,6 s: sem isso, a fila de histórico gastava as 38 vagas em 15 s e o monitoramento e o sob demanda esperavam até 45 s. Um 429 pausa o limitador pelo `Retry-After`; nunca insistimos, porque cerca de 15 respostas 429 seguidas geram bloqueio de 300 s |
 | Falhas intermitentes | Em 500, 502, 503, timeout ou erro de rede: até `RC_MAX_ATTEMPTS=3` tentativas, esperando 1 s e depois 2 s. O 502 vem em HTML: não tentar ler como JSON |
 | Erros sem nova tentativa | `400 cliente_nao_suportado` ou `401 credenciais_invalidas`: erro de configuração, registrado no log. **Na subida**, o `lifespan` faz o login antes de aceitar requisições: erro de configuração aborta a subida e o container para (`restart: on-failure:3`). Se a API externa só estiver fora do ar, a nossa sobe mesmo assim, com um aviso no log. **Com a API rodando**, o cliente só repassa o erro, sem bloqueio próprio (as credenciais só mudam recriando o container), e o orquestrador decide quando travar (ver *Erro de configuração* na 1.3). `400 parametro_invalido`: bug nosso, apenas registra no log |
-| Registro | **Cada tentativa** vira uma linha em `requisicoes_externas` (`rota`, `metodo`, `status`, `duracao_ms`, `sucesso`, `erro`, `tentativa`) e uma linha no log do terminal. `sucesso` = status 2xx |
-| Nomes | Os schemas de `services/rotacerta/schemas.py` validam o JSON externo sem renomear campos. O resumo é gravado como chega |
+| Registro | **Cada tentativa** vira uma linha em `requisicoes_externas` (`rota`, `metodo`, `status`, `duracao_ms`, `sucesso`, `erro`, `tentativa`, `formato`) e uma linha no log do terminal. `sucesso` = status 2xx |
+| Itens obrigatórios | Os da lista do enunciado: código, nota fiscal e pedido, destinatário (nome, cidade, UF), origem (cidade, UF), carga (peso, volumes, valores), situação (status, previsão, `entregue_em`), datas do portal e ocorrências (tipo, descrição, local, data e hora). **A chave tem que vir**; o valor pode ser nulo onde a coluna aceita nulo. Cada item aceita os nomes de `RC_CAMPO_<ITEM>` no `.env` (ver 1.6), e o `model_dump` devolve sempre o nosso nome: uma renomeação na API externa não muda o banco nem a nossa API. Se a resposta trouxer mais de um nome aceito, vale o primeiro da lista |
+| Demais dados | `ultima_ocorrencia` é opcional: se não vier, fica nula. Chaves que o schema não conhece (como `canal_venda`, desde 06/12) são ignoradas. O resumo é gravado como chega |
+| Mudança de formato | Toda resposta 2xx de listagem e de detalhe é comparada com o schema, e a diferença vai para a coluna `formato`: `{faltando, novos, variaveis}`. `faltando` são os itens que não vieram com nenhum nome aceito, `novos` são as chaves desconhecidas e `variaveis` traz, para cada obrigatório faltando, a variável do `.env` e o valor atual dela. No terminal, um aviso só quando o formato de uma rota muda. **Obrigatório faltando** (ou com tipo errado): `FormatError` (`formato_invalido`), nada é gravado e os cursores não andam. A correção é acrescentar o nome novo na variável e recriar o container (`docker compose up -d api`); os cursores recuperam o que ficou para trás |
 
 ### 1.3 Sincronização (`services/sync/`)
 
@@ -184,12 +186,12 @@ monitoramento:                                      │◄── a cada 30s, a p
 
 **Fila de histórico** (`history.py`). Na primeira subida são cerca de 1.900 detalhes, perto de 55 min a 38 req/min. Depois disso, umas poucas chamadas por minuto.
 - Pendente = `historico_em IS NULL OR historico_em < atualizado_em`.
-- Ordem: primeiro os códigos pedidos sob demanda (fila em memória), depois os pendentes do mais recente para o mais antigo (`atualizado_em DESC`).
-- `GET /v2/entregas/{codigo}` → upsert da entrega → insere as ocorrências que faltam (`ON CONFLICT DO NOTHING`) → `historico_em = atualizado_em` do detalhe.
+- Ordem: os pendentes do mais recente para o mais antigo (`atualizado_em DESC`), lidos em lotes de 50. Um código sai do lote antes da busca: se ela falhar, ele volta num lote seguinte e não trava a fila.
+- `GET /v2/entregas/{codigo}` → upsert da entrega → insere as ocorrências que faltam (`ON CONFLICT DO NOTHING`) → `historico_em = atualizado_em` **da própria linha** depois do upsert. Assim uma edição local mais nova que o detalhe não fica pendente para sempre.
 - Um 404 também marca `historico_em`. Isso cobre entregas criadas pelo nosso CRUD, que não existem lá fora, e evita repetir a busca para sempre.
 - Sem pendentes, a tarefa dorme 5 s.
 
-**Sob demanda.** Se o histórico de uma entrega estiver pendente, `GET /api/entregas/{codigo_rastreio}` a coloca na frente da fila e espera até `SYNC_ON_DEMAND_WAIT_SECONDS=5`. Depois responde com o que estiver no banco, com ou sem o histórico.
+**Sob demanda.** Se o histórico de uma entrega estiver pendente, `GET /api/entregas/{codigo_rastreio}` busca o detalhe numa chamada própria, com a prioridade `sob_demanda` no limitador (acima da fila de histórico), e espera até `SYNC_ON_DEMAND_WAIT_SECONDS=5`. Dois pedidos do mesmo código geram uma só chamada. Depois responde com o que estiver no banco, com ou sem o histórico; a busca continua em segundo plano.
 
 **Erro de configuração com a API rodando** (`orchestrator.py`). Como as credenciais só mudam recriando o container, esse erro não se resolve sozinho:
 - o primeiro `ConfigurationError` de qualquer tarefa pausa **todas** as tarefas por 60 s (`estado: pausada`). Erros que chegam durante a pausa não contam de novo, porque várias tarefas falham juntas;
@@ -198,7 +200,7 @@ monitoramento:                                      │◄── a cada 30s, a p
 - travada, a nossa API continua servindo o banco: listagem, painel e CRUD funcionam, e o detalhe responde sem esperar o histórico sob demanda;
 - só sai desse estado subindo a API de novo.
 
-**Estado** (`GET /api/sincronizacao`), no formato `{estado: "ativa" | "pausada" | "travada", erro: {erro, mensagem, desde} | null, carga_inicial: {cursor, concluida}, monitoramento: {cursor, ultimo_ciclo_em, novas, atualizadas, sem_mudanca}, historico: {pendentes, total}, sincronizado_em, erros_recentes}`. O `sincronizado_em` é o horário do último ciclo do monitoramento bem-sucedido.
+**Estado** (`GET /api/sincronizacao`), no formato `{estado: "ativa" | "pausada" | "travada", erro: {erro, mensagem, desde} | null, carga_inicial: {cursor, concluida}, monitoramento: {cursor, ultimo_ciclo_em, novas, atualizadas, sem_mudanca}, historico: {pendentes, total}, formato: {<rota>: {faltando, novos, variaveis}}, sincronizado_em, erros_recentes}`. O `formato` traz o último formato diferente do esperado em cada rota, para corrigir o `.env` sem procurar no log. O `sincronizado_em` é o horário do último ciclo do monitoramento bem-sucedido.
 
 Valores da coluna `tarefa` em `requisicoes_externas`: `carga_inicial`, `monitoramento`, `historico`, `sob_demanda`, `resumo` e `sessao`.
 
@@ -218,7 +220,7 @@ Valores da coluna `tarefa` em `requisicoes_externas`: `carga_inicial`, `monitora
 | `GET /painel/resumo` | A cópia mais recente do resumo, como veio da API externa, com `sincronizado_em`. Se ainda não houver cópia, devolve tudo zerado e `sincronizado_em: null`. |
 | `GET /sincronizacao` | Estado da sincronização (ver 1.3). |
 | `POST /sincronizacao` | Dispara um ciclo do monitoramento na hora. Se já houver um rodando, devolve 202 sem iniciar outro. Com a sincronização travada, devolve `503 sincronizacao_travada`, com a causa na `mensagem`. |
-| `GET /requisicoes` | Log das chamadas à API externa, da mais recente para a mais antiga, com paginação (`pagina`, `por_pagina`). Filtros: `sucesso`, `tarefa`, `rota`, `status`, `desde`. |
+| `GET /requisicoes` | Log das chamadas à API externa, da mais recente para a mais antiga, com paginação (`pagina`, `por_pagina`), incluindo o `formato` de cada resposta (ver 1.2). Filtros: `sucesso`, `tarefa`, `rota`, `status`, `desde`. |
 | `GET /metricas` | `{total, sucesso, falha, por_rota: [{rota, total, sucesso, falha}]}`, calculado por SQL sobre `requisicoes_externas`. |
 
 Os filtros de `GET /entregas` seguem a API externa com duas diferenças:
@@ -231,6 +233,7 @@ Os logs são em português.
 - **Request recebida:** uma linha com método, rota, status colorido e duração.
 - **Chamada externa:** uma linha recuada com método, endpoint, status, duração e número da tentativa. Avisos em amarelo para 429 e 5xx.
 - **Resumo de cada ciclo:** `Monitoramento: +3 novas · 5 atualizadas · 12 sem mudança · histórico 820/1605`.
+- **Mudança de formato:** um aviso quando o formato de uma rota muda, por exemplo `Formato da API externa mudou em GET /v2/entregas: faltando: itens[].destinatario.nome · novos: itens[].destinatario.cliente · edite RC_CAMPO_DESTINATARIO_NOME no .env (hoje: razao_social,nome)`.
 - O token aparece mascarado e a senha nunca é registrada.
 
 ### 1.6 Variáveis do `.env` usadas pela API
@@ -244,6 +247,7 @@ Os logs são em português.
 | `SYNC_INTERVAL_SECONDS` | 30 | Intervalo do monitoramento |
 | `SYNC_MARGIN_SECONDS` | 120 | Margem do `atualizado_desde` do monitoramento |
 | `SYNC_ON_DEMAND_WAIT_SECONDS` | 5 | Espera do detalhe sob demanda |
+| `RC_CAMPO_<ITEM>` | os nomes de hoje | Nomes aceitos para cada item obrigatório, separados por vírgula. São 24, de `RC_CAMPO_CODIGO_RASTREIO` a `RC_CAMPO_OCORRENCIA_OCORRIDO_EM`; os blocos `destinatario`, `origem` e `ocorrencias` também têm a sua. Hoje `RC_CAMPO_DESTINATARIO_NOME=razao_social,nome` e `RC_CAMPO_PREVISAO_ENTREGA=previsao,previsao_entrega` |
 | `POSTGRES_*` | (seção 2.4) | Conexão com o banco |
 
 ### 1.7 Ordem de implementação
@@ -336,7 +340,8 @@ CREATE TABLE requisicoes_externas (
   sucesso     boolean      NOT NULL,       -- status 2xx
   tentativa   smallint     NOT NULL,
   duracao_ms  int          NOT NULL,
-  erro        varchar(200)                 -- campo "erro" da resposta ou nome da exceção
+  erro        varchar(200),                -- campo "erro" da resposta ou nome da exceção
+  formato     jsonb                        -- {faltando, novos, variaveis}; nulo se a resposta veio como o schema espera
 );
 CREATE INDEX ON requisicoes_externas (criado_em DESC);
 

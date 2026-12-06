@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from ...config import BRT, settings
 from ...database import engine
 from ...logger import log
-from ...models import sync_state
+from ...models import deliveries, sync_state
 from ..rotacerta.client import RotaCertaClient
 from .common import PAGE_SIZE, UpsertCounts, api_datetime, save_deliveries
 
@@ -44,5 +44,6 @@ async def run_cycle(client: RotaCertaClient) -> MonitorCycle:
 
     async with engine.begin() as conn:
         await sync_state.save_monitor_cycle(conn, newest, started_at)
-    log.info(f"Monitoramento: {counts}")
+        pending, total = await deliveries.count_history(conn)
+    log.info(f"Monitoramento: {counts} · histórico {total - pending}/{total}")
     return MonitorCycle(started_at, counts)

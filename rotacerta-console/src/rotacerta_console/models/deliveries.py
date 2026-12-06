@@ -20,6 +20,7 @@ from sqlalchemy import (
     or_,
     select,
     true,
+    update,
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -211,3 +212,36 @@ async def get_delivery(conn: AsyncConnection, tracking_code: str) -> dict[str, A
     stmt = _select_deliveries.where(deliveries.c.codigo_rastreio == tracking_code)
     row = (await conn.execute(stmt)).mappings().one_or_none()
     return _nest(row) if row else None
+
+
+_history_pending = or_(
+    deliveries.c.historico_em.is_(None),
+    deliveries.c.historico_em < deliveries.c.atualizado_em,
+)
+
+
+async def list_history_pending(conn: AsyncConnection, limit: int) -> list[str]:
+    stmt = (
+        select(deliveries.c.codigo_rastreio)
+        .where(_history_pending)
+        .order_by(deliveries.c.atualizado_em.desc(), deliveries.c.codigo_rastreio)
+        .limit(limit)
+    )
+    return list((await conn.scalars(stmt)).all())
+
+
+async def count_history(conn: AsyncConnection) -> tuple[int, int]:
+    """Devolve (pendentes, total) da fila de histórico."""
+    stmt = select(func.count().filter(_history_pending), func.count()).select_from(deliveries)
+    pending, total = (await conn.execute(stmt)).one()
+    return int(pending), int(total)
+
+
+async def mark_history_synced(conn: AsyncConnection, tracking_code: str) -> None:
+    # A própria linha, e não o atualizado_em do detalhe: depois do upsert ela tem o mais novo
+    # dos dois. Assim uma edição local (mais nova que o detalhe) não fica pendente para sempre
+    await conn.execute(
+        update(deliveries)
+        .where(deliveries.c.codigo_rastreio == tracking_code)
+        .values(historico_em=deliveries.c.atualizado_em)
+    )

@@ -1,10 +1,24 @@
 from datetime import timedelta, timezone
+from typing import Annotated
 
-from pydantic import SecretStr
-from pydantic_settings import BaseSettings
+from pydantic import BeforeValidator, Field, SecretStr
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import URL
 
 BRT = timezone(timedelta(hours=-3))
+FIELD_ENV_PREFIX = "RC_CAMPO_"
+
+
+def _split_names(value: object) -> object:
+    if isinstance(value, str):
+        return tuple(name.strip() for name in value.split(",") if name.strip())
+    return value
+
+
+# No .env: nomes separados por vírgula; se a resposta trouxer mais de um, vale o primeiro
+AcceptedNames = Annotated[
+    tuple[str, ...], NoDecode, BeforeValidator(_split_names), Field(min_length=1)
+]
 
 
 class Settings(BaseSettings):
@@ -39,4 +53,39 @@ class Settings(BaseSettings):
         )
 
 
+class FieldNames(BaseSettings):
+    """Nomes aceitos para cada item obrigatório da API externa (RC_CAMPO_<ITEM> no .env).
+
+    Se a API renomear um item, basta acrescentar o nome novo na variável e recriar o container.
+    """
+
+    model_config = SettingsConfigDict(env_prefix=FIELD_ENV_PREFIX)
+
+    codigo_rastreio: AcceptedNames = ("codigo_rastreio",)
+    nota_fiscal: AcceptedNames = ("nota_fiscal",)
+    pedido_cliente: AcceptedNames = ("pedido_cliente",)
+    destinatario: AcceptedNames = ("destinatario",)
+    destinatario_nome: AcceptedNames = ("razao_social", "nome")
+    destinatario_cidade: AcceptedNames = ("cidade",)
+    destinatario_uf: AcceptedNames = ("uf",)
+    origem: AcceptedNames = ("origem",)
+    origem_cidade: AcceptedNames = ("cidade",)
+    origem_uf: AcceptedNames = ("uf",)
+    peso_kg: AcceptedNames = ("peso_kg",)
+    volumes: AcceptedNames = ("volumes",)
+    valor_mercadoria: AcceptedNames = ("valor_mercadoria",)
+    valor_frete: AcceptedNames = ("valor_frete",)
+    status: AcceptedNames = ("status",)
+    previsao_entrega: AcceptedNames = ("previsao", "previsao_entrega")
+    entregue_em: AcceptedNames = ("entregue_em",)
+    criado_em: AcceptedNames = ("criado_em",)
+    atualizado_em: AcceptedNames = ("atualizado_em",)
+    ocorrencias: AcceptedNames = ("ocorrencias",)
+    ocorrencia_tipo: AcceptedNames = ("tipo",)
+    ocorrencia_descricao: AcceptedNames = ("descricao",)
+    ocorrencia_local: AcceptedNames = ("local",)
+    ocorrencia_ocorrido_em: AcceptedNames = ("ocorrido_em",)
+
+
 settings = Settings()
+field_names = FieldNames()

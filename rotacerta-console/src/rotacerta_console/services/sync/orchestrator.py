@@ -17,13 +17,15 @@ from ...logger import log
 from ...models import sync_state
 from ...models.external_requests import SyncTask
 from ..rotacerta.client import ConfigurationError, RotaCertaClient, RotaCertaError
-from . import monitor, summary
+from . import history, monitor, summary
 from .backfill import Backfill
+from .history import HistoryQueue
 from .monitor import MonitorCycle
 
 CONFIGURATION_PAUSE_SECONDS = 60
 MAX_CONFIGURATION_FAILURES = 3
 RETRY_AFTER_FAILURE_SECONDS = 5
+HISTORY_IDLE_SECONDS = 5
 RECENT_ERRORS_KEPT = 20
 
 
@@ -100,6 +102,7 @@ class SyncOrchestrator:
         self.last_cycle: MonitorCycle | None = None
         self.recent_errors: deque[RecentError] = deque(maxlen=RECENT_ERRORS_KEPT)
         self._tasks: list[asyncio.Task[None]] = []
+        self._on_demand: dict[str, asyncio.Task[bool | None]] = {}
         self._wake = asyncio.Event()
         self._cycle_running = False
 
@@ -111,10 +114,11 @@ class SyncOrchestrator:
         else:
             self._spawn("carga_inicial", self._backfill_loop())
         self._spawn("monitoramento", self._monitor_loop())
+        self._spawn("historico", self._history_loop())
 
     async def stop(self) -> None:
         self._halt()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*self._tasks, *self._on_demand.values(), return_exceptions=True)
 
     def trigger_cycle(self) -> bool:
         """Antecipa o próximo ciclo do monitoramento. False se já houver um rodando."""
@@ -123,13 +127,31 @@ class SyncOrchestrator:
         self._wake.set()
         return True
 
+    async def request_history(self, tracking_code: str) -> None:
+        """Sob demanda: busca o histórico agora e espera até SYNC_ON_DEMAND_WAIT_SECONDS."""
+        if self.gate.status is not SyncStatus.ACTIVE:
+            return
+        task = self._on_demand.get(tracking_code)
+        if task is None:
+            fetch = functools.partial(
+                history.fetch_history, self._client, tracking_code, "sob_demanda"
+            )
+            task = asyncio.create_task(
+                self._guarded("sob_demanda", fetch), name=f"sync-sob_demanda-{tracking_code}"
+            )
+            task.add_done_callback(_log_crash)
+            task.add_done_callback(lambda _: self._on_demand.pop(tracking_code, None))
+            self._on_demand[tracking_code] = task
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), settings.sync_on_demand_wait_seconds)
+
     def _spawn(self, name: str, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coro, name=f"sync-{name}")
         task.add_done_callback(_log_crash)
         self._tasks.append(task)
 
     def _halt(self) -> None:
-        for task in self._tasks:
+        for task in [*self._tasks, *self._on_demand.values()]:
             task.cancel()
 
     async def _backfill_loop(self) -> None:
@@ -155,6 +177,15 @@ class SyncOrchestrator:
                 )
             self._cycle_running = False
             await self._wait_next_cycle()
+
+    async def _history_loop(self) -> None:
+        queue = HistoryQueue(self._client)
+        while True:
+            fetched = await self._guarded("historico", queue.step)
+            if fetched is None:
+                await asyncio.sleep(RETRY_AFTER_FAILURE_SECONDS)
+            elif not fetched:
+                await asyncio.sleep(HISTORY_IDLE_SECONDS)
 
     async def _wait_next_cycle(self) -> None:
         with contextlib.suppress(TimeoutError):
@@ -191,7 +222,7 @@ def _describe(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _log_crash(task: asyncio.Task[None]) -> None:
+def _log_crash(task: asyncio.Task[Any]) -> None:
     # Rede de segurança: uma tarefa não pode morrer calada
     if not task.cancelled() and (exc := task.exception()) is not None:
         log.error(f"Tarefa {task.get_name()} parou com erro", exc_info=exc)

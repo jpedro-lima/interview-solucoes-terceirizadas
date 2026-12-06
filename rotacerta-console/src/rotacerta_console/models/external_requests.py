@@ -16,6 +16,7 @@ from sqlalchemy import (
     insert,
     select,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from .metadata import metadata
@@ -34,6 +35,8 @@ external_requests = Table(
     Column("tentativa", SmallInteger, nullable=False),
     Column("duracao_ms", Integer, nullable=False),
     Column("erro", String(200)),
+    # Diferenças entre a resposta e o schema (faltando, novos, variaveis); nulo se não houver
+    Column("formato", JSONB(none_as_null=True)),
 )
 
 Index("ix_requisicoes_externas_criado_em", external_requests.c.criado_em.desc())
@@ -59,6 +62,7 @@ async def record_request(
     attempt: int,
     duration_ms: int,
     error: str | None = None,
+    format_report: dict[str, Any] | None = None,
 ) -> None:
     # Cada tentativa vira uma linha; textos cortados no tamanho das colunas
     await conn.execute(
@@ -72,6 +76,7 @@ async def record_request(
             tentativa=attempt,
             duracao_ms=duration_ms,
             erro=error[:200] if error else None,
+            formato=format_report,
         )
     )
 

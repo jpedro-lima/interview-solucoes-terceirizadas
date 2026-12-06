@@ -9,6 +9,8 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from pydantic import BaseModel, ValidationError
+from rich.markup import escape
 
 from ...config import BRT, settings
 from ...database import engine
@@ -16,7 +18,7 @@ from ...logger import log, log_external_call, mask_token
 from ...models import external_requests
 from ...models.external_requests import SyncTask
 from .rate_limiter import RateLimiter
-from .schemas import AuthSession, DeliveryDetail, DeliveryPage
+from .schemas import AuthSession, DeliveryDetail, DeliveryPage, describe_report, format_report
 
 API_PREFIX = "/api/_"
 RENEW_BEFORE_SECONDS = 20
@@ -62,6 +64,11 @@ class UnavailableError(RotaCertaError):
     pass
 
 
+class FormatError(RotaCertaError):
+    # Resposta 2xx fora do schema: um item obrigatório sumiu ou mudou de nome (RC_CAMPO_* no .env)
+    pass
+
+
 class RotaCertaClient:
     def __init__(self) -> None:
         self._http = httpx.AsyncClient(
@@ -73,6 +80,8 @@ class RotaCertaClient:
         self._session_lock = asyncio.Lock()
         self._token: str | None = None
         self._expires_at = 0.0
+        # Último formato diferente do esperado, por rota; o /sincronizacao mostra daqui
+        self.format_reports: dict[str, dict[str, Any]] = {}
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -86,17 +95,21 @@ class RotaCertaClient:
             log.warning(f"API externa indisponível na subida ({exc}); a sincronização tenta depois")
 
     async def list_deliveries(self, task: SyncTask, params: QueryParams) -> DeliveryPage:
-        response = await self._call(task, "GET", "/v2/entregas", "/v2/entregas", params=params)
+        response = await self._call(
+            task, "GET", "/v2/entregas", "/v2/entregas", params=params, schema=DeliveryPage
+        )
         self._raise_for_status(response)
-        return DeliveryPage.model_validate_json(response.content)
+        return _parse(DeliveryPage, response)
 
     async def get_delivery(self, task: SyncTask, tracking_code: str) -> DeliveryDetail | None:
         path = f"/v2/entregas/{quote(tracking_code, safe='')}"
-        response = await self._call(task, "GET", "/v2/entregas/{codigo}", path)
+        response = await self._call(
+            task, "GET", "/v2/entregas/{codigo}", path, schema=DeliveryDetail
+        )
         if response.status_code == 404 and _error_code(response) == "nao_encontrado":
             return None
         self._raise_for_status(response)
-        return DeliveryDetail.model_validate_json(response.content)
+        return _parse(DeliveryDetail, response)
 
     async def get_summary(self, task: SyncTask = "resumo") -> dict[str, Any]:
         response = await self._call(task, "GET", "/v2/painel/resumo", "/v2/painel/resumo")
@@ -116,6 +129,7 @@ class RotaCertaClient:
         params: QueryParams | None = None,
         body: dict[str, Any] | None = None,
         authenticated: bool = True,
+        schema: type[BaseModel] | None = None,
     ) -> httpx.Response:
         # Uma chamada lógica pode virar várias tentativas; cada uma pega vaga no limitador,
         # vira uma linha em requisicoes_externas e uma linha no log
@@ -143,7 +157,12 @@ class RotaCertaClient:
 
             status = response.status_code
             code = _error_code(response)
-            await self._register(task, method, route, url, status, attempt, started, code)
+            report = None
+            if schema is not None and response.is_success:
+                report = format_report(schema, _json_body(response))
+            await self._register(task, method, route, url, status, attempt, started, code, report)
+            if schema is not None and response.is_success:
+                self._track_format(method, route, report)
 
             if status == 429:
                 pause = _retry_after(response)
@@ -224,6 +243,7 @@ class RotaCertaClient:
         attempt: int,
         started: float,
         error: str | None,
+        report: dict[str, Any] | None = None,
     ) -> None:
         duration_ms = int((time.perf_counter() - started) * 1000)
         log_external_call(task, method, url, status, duration_ms, attempt, error)
@@ -239,10 +259,24 @@ class RotaCertaClient:
                     attempt=attempt,
                     duration_ms=duration_ms,
                     error=error,
+                    format_report=report,
                 )
         except Exception:
             # Falha ao registrar não pode derrubar a sincronização
             log.exception("Não foi possível gravar a chamada em requisicoes_externas")
+
+    def _track_format(self, method: str, route: str, report: dict[str, Any] | None) -> None:
+        # Toda requisição grava o formato em requisicoes_externas; o terminal só avisa quando muda
+        if report == self.format_reports.get(route):
+            return
+        if report is None:
+            del self.format_reports[route]
+            log.info(f"Formato da API externa em {method} {route} voltou ao esperado")
+            return
+        self.format_reports[route] = report
+        log.warning(
+            f"Formato da API externa mudou em {method} {route}: {escape(describe_report(report))}"
+        )
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         if response.is_success:
@@ -251,6 +285,23 @@ class RotaCertaClient:
         message = _error_message(response)
         log.error(f"API externa recusou a chamada: {response.status_code} {code} ({message})")
         raise RotaCertaError(response.status_code, code, message)
+
+
+def _parse[M: BaseModel](schema: type[M], response: httpx.Response) -> M:
+    try:
+        return schema.model_validate_json(response.content)
+    except ValidationError as exc:
+        report = format_report(schema, _json_body(response))
+        if report and report["faltando"]:
+            detail = describe_report(report)
+        else:
+            first = exc.errors()[0]
+            detail = f"{'.'.join(str(part) for part in first['loc'])}: {first['msg']}"
+        raise FormatError(
+            response.status_code,
+            "formato_invalido",
+            f"Resposta fora do formato esperado ({detail})",
+        ) from exc
 
 
 def _json_body(response: httpx.Response) -> dict[str, Any] | None:
