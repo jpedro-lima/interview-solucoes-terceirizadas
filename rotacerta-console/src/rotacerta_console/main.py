@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request, Response
 
 from .database import create_schema, engine
 from .logger import log, log_request, setup_logging
+from .services.rotacerta.client import RotaCertaClient
 
 setup_logging()
 
@@ -14,8 +15,14 @@ setup_logging()
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     await create_schema()
     log.info("Banco pronto: tabelas e extensão unaccent verificadas")
-    yield
-    await engine.dispose()
+
+    client = RotaCertaClient()
+    try:
+        await client.verify_credentials()
+        yield
+    finally:
+        await client.aclose()
+        await engine.dispose()
 
 
 app = FastAPI(

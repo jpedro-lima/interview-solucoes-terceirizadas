@@ -3,6 +3,12 @@ from datetime import date, datetime
 from pydantic import BaseModel, Field
 
 
+class AuthSession(BaseModel):
+    # Resposta de POST /auth/sessao e /auth/renovar; o refresh vem no cookie rc_rt
+    access_token: str
+    expira_em: datetime | None = None
+
+
 class Recipient(BaseModel):
     nome: str
     cidade: str
