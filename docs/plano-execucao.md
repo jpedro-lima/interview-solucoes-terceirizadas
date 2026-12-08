@@ -427,22 +427,24 @@ db:
 
 - Projeto criado com Vite (`npm create vite@latest front -- --template react-ts`, pasta depois renomeada para `rotacerta-front/`), em **TypeScript**: Vite 8, React 19, TypeScript 7 e o Oxlint do template.
 - shadcn/ui (`npx shadcn@latest init -t vite -b radix -p nova`): Tailwind 4, Radix e o preset Nova, com ícones lucide, fonte Geist e cor base `neutral`. O `cn` das classes vem do pacote npm `cn`, mantido pelo shadcn, que exige **Node ≥ 22** (o Vite 8 também).
-- Mais quatro libs: `react-router` 7 (modo declarativo), `@tanstack/react-query`, `date-fns` (formatação em pt-BR) e `@date-fns/tz` (datas sempre no horário de Brasília). O toast é o `sonner`, instalado pelo shadcn.
-- **Dados da API:** React Query cuida do cache e do polling de 30 s, configurado uma vez no `QueryClient`. Os tipos em `src/api` têm nomes em inglês e campos iguais aos do JSON (`type Delivery = { codigo_rastreio: string; … }`). Cada recurso tem um `queryOptions` (`deliveriesQuery`, `summaryQuery`…), que as páginas passam ao `useQuery`.
-- **Erros:** um único ponto, no `QueryClient`, mostra a `mensagem` de qualquer erro num toast. O id do toast é o código do `erro`: consultas que falham juntas, e de novo a cada polling, atualizam o mesmo toast. 4xx não é repetido; sem conexão e 5xx ganham mais uma tentativa.
+- Mais cinco libs: `axios`, `react-router` 7 (modo declarativo), `@tanstack/react-query`, `date-fns` (formatação em pt-BR) e `@date-fns/tz` (datas sempre no horário de Brasília). O toast é o `sonner`, instalado pelo shadcn.
+- **Dados da API:**
+  - `src/api/axios.ts`: instância do axios com o prefixo `/api` e timeout de 15 s. Filtros vazios ficam fora da query string, e todo erro vira `ApiError` com `{erro, mensagem}` (sem resposta: `sem_conexao`; timeout: `tempo_esgotado`);
+  - as chamadas e os hooks ficam em dois arquivos: `delivery.hooks.ts` (`useDeliveriesQuery`, `useDeliveryQuery`) e `sync.hooks.ts` (`useSyncStateQuery`, `useRefreshSyncMutation`, `useExternalRequestsQuery`, `useMetricsQuery`). Os tipos ficam em `types.ts`, com nomes em inglês e campos iguais aos do JSON (`type Delivery = { codigo_rastreio: string; … }`);
+  - React Query cuida do cache e do polling de 30 s, configurado no `QueryClient` do `App.tsx`. Ficou no lugar de hooks próprios porque o polling muda de intervalo (sincronização a cada 10 s, detalhe a cada 3 s com o histórico pendente), o cabeçalho divide uma única consulta entre dois componentes, a página anterior fica na tela enquanto a nova carrega e o Atualizar recarrega todas as consultas.
+- **Erros:** cada query declara a mensagem em `meta.errorMessage`, e o `QueryCache.onError` do `App.tsx` mostra o toast uma vez por busca que falhou (no React Query 5, o `useQuery` não tem `onError`). A mutation do Atualizar usa o próprio `onError`. O toast mostra a `mensagem` da API, e o id é o código do `erro`: consultas que falham juntas, e de novo a cada polling, atualizam o mesmo toast. O `errorMessage` só aparece num erro que não veio da API. 4xx não é repetido; sem conexão e 5xx ganham mais uma tentativa.
 - **Filtros:** um Context puro do React (`FiltersProvider` no `App`). Os filtros de Entregas e de Requisições persistem ao navegar entre as páginas; recarregar o navegador volta ao padrão. Os campos têm os nomes dos parâmetros da nossa API (`busca`, `uf_destino`…) e vão direto para a query string. Mudar um filtro volta para a página 1.
 
 ```
 rotacerta-front/          # sem Dockerfile: o build roda no nginx/Dockerfile
 ├── package.json · vite.config.ts · tsconfig.json · components.json (shadcn) · .oxlintrc.json
 └── src/
-    ├── api/              # client (fetch e ApiError), types, queryClient e um arquivo por grupo de rotas
+    ├── api/              # axios.ts (instância e ApiError), delivery.hooks.ts, sync.hooks.ts e types.ts
     ├── components/       # ui/ (gerados pelo shadcn) + componentes do domínio
     ├── context/          # filters.ts (Context, padrões e useFilters) e FiltersProvider.tsx
-    ├── hooks/            # useNow: relógio que faz andar os textos relativos ("há 6 min")
     ├── pages/            # DeliveriesPage, RequestsPage
     ├── lib/              # formatação (data, moeda, peso), rótulos dos status, utils
-    ├── App.tsx           # providers, layout e rotas
+    ├── App.tsx           # QueryClient, providers, layout e rotas
     └── main.tsx
 ```
 
@@ -486,7 +488,7 @@ As rotas do front também ficam em português (`/entregas`, `/requisicoes`); os 
 **Entregas (`/entregas`).**
 - Um card grande, que é só o contêiner ("Planilha de entregas"), com os filtros no topo, a tabela no meio e, no rodapé, a mesma paginação das Requisições ("Página X de Y · N entregas"). 20 linhas por página.
 - **Tabela** com aparência de planilha (grade em todas as células e cabeçalho destacado). Colunas: código, nota fiscal, destinatário, destino (cidade/UF), status, previsão e atualização. Os demais campos ficam no detalhe.
-- **Atualização** em texto relativo: "agora" (menos de 1 min), "há 6 min", "há 2 h", "há 3 dias". Vem do `formatDistanceStrict` do date-fns, com o locale pt-BR e minutos e horas abreviados. A data completa aparece ao passar o mouse. Um relógio de 30 s (`useNow`) faz o texto andar mesmo quando o polling não traz nada novo.
+- **Atualização** em texto relativo: "agora" (menos de 1 min), "há 6 min", "há 2 h", "há 3 dias". Vem do `formatDistanceToNowStrict` do date-fns, com o locale pt-BR e minutos e horas abreviados, calculado cada vez que a tabela é desenhada. A data completa aparece ao passar o mouse. Sem relógio próprio, por decisão do usuário (08/12): se o polling não trouxer nada novo, o texto só anda quando a tabela for desenhada de novo.
 - **Filtros (no Context):**
   - busca, o único campo livre, aplicada com Enter (a API procura no código, na nota fiscal, no pedido, no destinatário e nas cidades, sem acento);
   - status e UF de destino em select;
