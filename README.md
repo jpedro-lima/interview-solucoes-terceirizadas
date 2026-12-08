@@ -23,10 +23,10 @@ mkdir -p nginx/cert           # opcional: assim o certificado gerado fica com o 
 docker compose up -d --build
 ```
 
-| Endereço | O quê |
-|---|---|
-| `https://127.0.0.1` | Painel |
-| `https://127.0.0.1/api/docs` | Swagger da API. Criar, editar e excluir entregas é feito por aqui |
+| Endereço                                     | O quê                                                                                               |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `https://127.0.0.1`                          | Painel                                                                                              |
+| `https://127.0.0.1/api/docs`                 | Swagger da API. Criar, editar e excluir entregas é feito por aqui                                   |
 | `jdbc:postgresql://localhost:5432/rotacerta` | Banco, com o usuário e a senha do `.env` (porta e nome vêm de `POSTGRES_HOST_PORT` e `POSTGRES_DB`) |
 
 - O certificado é autoassinado e gerado na primeira subida, então o navegador mostra um aviso. `https://localhost` também funciona.
@@ -58,12 +58,12 @@ O código segue a arquitetura em camadas: `controllers/` (rotas HTTP), `schemas/
 
 Ao subir, a API cria as tabelas que faltam, faz login na RotaCerta e inicia as tarefas de sincronização. As tarefas são `asyncio.Task` no mesmo processo do uvicorn. Como tudo é espera de rede ou de banco, uma tarefa não trava as outras nem as requests do front. Os cursores ficam no banco, então reiniciar o container retoma de onde parou.
 
-| Tarefa | O que faz | Ritmo |
-|---|---|---|
-| Carga inicial | Roda só na primeira subida. Lê todas as entregas atualizadas antes desse momento, das mais antigas para as mais novas, avançando por cursor de `atualizado_em` | ~3 min, uma vez |
-| Monitoramento | A cada 30 s, busca o que mudou desde o último ciclo (com 120 s de margem) e grava uma cópia do resumo do painel da RotaCerta. O botão Atualizar do front dispara um ciclo na hora | entrega nova em até ~1 min |
-| Fila de histórico | Busca o detalhe, com todas as ocorrências, de cada entrega com o histórico desatualizado, da mais recente para a mais antiga | ~20 por minuto |
-| Sob demanda | Ao abrir uma entrega com o histórico pendente, o detalhe dela passa na frente da fila. A API espera até 5 s e responde com o que tiver | ~1,3 s |
+| Tarefa            | O que faz                                                                                                                                                                         | Ritmo                      |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| Carga inicial     | Roda só na primeira subida. Lê todas as entregas atualizadas antes desse momento, das mais antigas para as mais novas, avançando por cursor de `atualizado_em`                    | ~3 min, uma vez            |
+| Monitoramento     | A cada 30 s, busca o que mudou desde o último ciclo (com 120 s de margem) e grava uma cópia do resumo do painel da RotaCerta. O botão Atualizar do front dispara um ciclo na hora | entrega nova em até ~1 min |
+| Fila de histórico | Busca o detalhe, com todas as ocorrências, de cada entrega com o histórico desatualizado, da mais recente para a mais antiga                                                      | ~20 por minuto             |
+| Sob demanda       | Ao abrir uma entrega com o histórico pendente, o detalhe dela passa na frente da fila. A API espera até 5 s e responde com o que tiver                                            | ~1,3 s                     |
 
 Regras comuns:
 
@@ -75,14 +75,14 @@ Regras comuns:
 
 ### Endpoints (prefixo `/api`)
 
-| Rota | O quê |
-|---|---|
-| `GET /entregas` | Lista com busca, filtros (`status`, `uf_destino`, `atualizado_desde`), ordenação e paginação |
-| `GET /entregas/{codigo_rastreio}` | Detalhe com as ocorrências |
-| `POST`, `PUT` e `DELETE` em `/entregas` e `/entregas/{codigo_rastreio}/ocorrencias` | CRUD de entregas e ocorrências, só no nosso banco |
-| `GET /painel/resumo` | Última cópia do resumo da RotaCerta |
-| `GET` e `POST /sincronizacao` | Estado da sincronização; o POST dispara um ciclo do monitoramento |
-| `GET /requisicoes` e `GET /metricas` | Log das chamadas à RotaCerta e totais por rota |
+| Rota                                                                                | O quê                                                                                        |
+| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `GET /entregas`                                                                     | Lista com busca, filtros (`status`, `uf_destino`, `atualizado_desde`), ordenação e paginação |
+| `GET /entregas/{codigo_rastreio}`                                                   | Detalhe com as ocorrências                                                                   |
+| `POST`, `PUT` e `DELETE` em `/entregas` e `/entregas/{codigo_rastreio}/ocorrencias` | CRUD de entregas e ocorrências, só no nosso banco                                            |
+| `GET /painel/resumo`                                                                | Última cópia do resumo da RotaCerta                                                          |
+| `GET` e `POST /sincronizacao`                                                       | Estado da sincronização; o POST dispara um ciclo do monitoramento                            |
+| `GET /requisicoes` e `GET /metricas`                                                | Log das chamadas à RotaCerta e totais por rota                                               |
 
 Todo erro sai no formato `{"erro": "<codigo>", "mensagem": "<texto em português>"}`.
 
@@ -110,12 +110,12 @@ A raiz `/` e qualquer rota desconhecida levam a `/entregas`. Os filtros são man
 
 O TanStack Query recarrega as consultas sozinho, e o intervalo muda conforme o estado:
 
-| Consulta | Intervalo |
-|---|---|
-| Entregas, Requisições e métricas | 30 s |
-| Estado da sincronização (cabeçalho) | 10 s enquanto houver histórico pendente ou a sincronização estiver pausada; 30 s no resto do tempo |
-| Detalhe da entrega aberta | 3 s enquanto o histórico estiver pendente; 30 s depois |
-| Botão Atualizar | Dispara o ciclo e consulta o estado a cada 1 s até o `sincronizado_em` mudar (no máximo 20 s). Então recarrega todas as consultas |
+| Consulta                            | Intervalo                                                                                                                         |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Entregas, Requisições e métricas    | 30 s                                                                                                                              |
+| Estado da sincronização (cabeçalho) | 10 s enquanto houver histórico pendente ou a sincronização estiver pausada; 30 s no resto do tempo                                |
+| Detalhe da entrega aberta           | 3 s enquanto o histórico estiver pendente; 30 s depois                                                                            |
+| Botão Atualizar                     | Dispara o ciclo e consulta o estado a cada 1 s até o `sincronizado_em` mudar (no máximo 20 s). Então recarrega todas as consultas |
 
 Enquanto uma página nova carrega, a anterior fica na tela. Os erros aparecem num toast com a mensagem da API, e consultas que falham juntas atualizam o mesmo toast.
 
@@ -124,3 +124,13 @@ Enquanto uma página nova carrega, a anterior fica na tela. Os erros aparecem nu
 - [docs/plano-execucao.md](docs/plano-execucao.md): plano completo, com as decisões e o motivo de cada uma.
 - [docs/relatorio-sondagem.md](docs/relatorio-sondagem.md): comportamento medido da API da RotaCerta.
 - [docs/analise-rotacerta.md](docs/analise-rotacerta.md): análise do portal.
+
+## Como foi analisado o portal demonstrativo
+
+1. **Exploração manual.** Naveguei pelo portal e fui anotando as minhas impressões em [docs/analise-rotacerta.md](docs/analise-rotacerta.md).
+2. **Console do navegador.** Usei o console do navegador (Network), para entender o que cada componente da aplicação pedia à API e o que ela devolvia.
+3. **Testes com cURL.** Fiz testes rápidos para entender o acesso à API: autenticação, CORS e headers obrigatórios.
+4. **Script de sondagem.** Depois de confirmar que tinha visto todas as rotas do portal, pedi à IA um script para medir os limites da API: itens por página, requisições por minuto, tempo de espera depois de uma falha, duração do token e renovação do token. O script é o [docs/sondagem.sh](docs/sondagem.sh).
+5. **Relatório da sondagem.** Pedi à IA que rodasse o script e registrasse os resultados em [docs/relatorio-sondagem.md](docs/relatorio-sondagem.md).
+6. **Requisitos.** Com os limites medidos, levantei o que eu precisava da API fornecida e o que teria de construir para resolver o desafio.
+7. **Tecnologias e arquitetura.** Escolhi, entre as tecnologias que conheço, as que melhor atendiam a esses requisitos, e projetei a arquitetura em [docs/plano-execucao.md](docs/plano-execucao.md).
