@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 
+from .controllers import dashboard, deliveries, external_requests, sync
+from .controllers.errors import register_error_handlers
 from .database import create_schema, engine
 from .logger import log, log_request, setup_logging
 from .services.rotacerta.client import RotaCertaClient
@@ -13,12 +15,13 @@ setup_logging()
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     await create_schema()
     log.info("Banco pronto: tabelas e extensão unaccent verificadas")
 
     client = RotaCertaClient()
     orchestrator = SyncOrchestrator(client)
+    app.state.orchestrator = orchestrator
     try:
         await client.verify_credentials()
         await orchestrator.start()
@@ -37,6 +40,9 @@ app = FastAPI(
     redoc_url=None,
     lifespan=lifespan,
 )
+register_error_handlers(app)
+for router in (deliveries.router, dashboard.router, sync.router, external_requests.router):
+    app.include_router(router, prefix="/api")
 
 
 @app.middleware("http")

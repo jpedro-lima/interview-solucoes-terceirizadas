@@ -15,6 +15,7 @@ from sqlalchemy import (
     RowMapping,
     String,
     Table,
+    delete,
     func,
     literal_column,
     or_,
@@ -72,13 +73,25 @@ _DELIVERY_FIELDS = (
 )
 
 
+# Campos que o PUT do CRUD pode mudar: o código é a chave e as datas do portal são do servidor
+_EDITABLE_FIELDS = tuple(
+    key for key in _DELIVERY_FIELDS if key not in {"codigo_rastreio", "criado_em", "atualizado_em"}
+)
+
+
+async def _address_ids(conn: AsyncConnection, delivery: Mapping[str, Any]) -> dict[str, int]:
+    recipient, origin = delivery["destinatario"], delivery["origem"]
+    return {
+        "destinatario_id": await upsert_address(
+            conn, recipient["cidade"], recipient["uf"], recipient["nome"]
+        ),
+        "origem_id": await upsert_address(conn, origin["cidade"], origin["uf"]),
+    }
+
+
 async def upsert_delivery(conn: AsyncConnection, delivery: Mapping[str, Any]) -> UpsertOutcome:
     values = {key: delivery.get(key) for key in _DELIVERY_FIELDS}
-    recipient, origin = delivery["destinatario"], delivery["origem"]
-    values["destinatario_id"] = await upsert_address(
-        conn, recipient["cidade"], recipient["uf"], recipient["nome"]
-    )
-    values["origem_id"] = await upsert_address(conn, origin["cidade"], origin["uf"])
+    values |= await _address_ids(conn, delivery)
 
     stmt = insert(deliveries).values(values)
     stmt = stmt.on_conflict_do_update(
@@ -96,6 +109,58 @@ async def upsert_delivery(conn: AsyncConnection, delivery: Mapping[str, Any]) ->
     if inserted is None:
         return UpsertOutcome.UNCHANGED
     return UpsertOutcome.INSERTED if inserted else UpsertOutcome.UPDATED
+
+
+async def create_delivery(conn: AsyncConnection, delivery: Mapping[str, Any]) -> bool:
+    """CRUD: cria com criado_em = atualizado_em = agora. False se o código já existe."""
+    values = {key: delivery.get(key) for key in _EDITABLE_FIELDS}
+    values |= await _address_ids(conn, delivery)
+    stmt = (
+        insert(deliveries)
+        .values(
+            codigo_rastreio=delivery["codigo_rastreio"],
+            criado_em=func.now(),
+            atualizado_em=func.now(),
+            **values,
+        )
+        .on_conflict_do_nothing(index_elements=[deliveries.c.codigo_rastreio])
+        .returning(deliveries.c.codigo_rastreio)
+    )
+    return (await conn.execute(stmt)).scalar_one_or_none() is not None
+
+
+async def update_delivery(
+    conn: AsyncConnection, tracking_code: str, delivery: Mapping[str, Any]
+) -> bool:
+    """CRUD: substitui os campos editáveis e grava atualizado_em = agora. False se não existe.
+
+    O upsert da sincronização só sobrescreve com um atualizado_em maior, então a edição local
+    vale até a API externa mandar uma alteração feita depois dela.
+    """
+    values = {key: delivery.get(key) for key in _EDITABLE_FIELDS}
+    values |= await _address_ids(conn, delivery)
+    stmt = (
+        update(deliveries)
+        .where(deliveries.c.codigo_rastreio == tracking_code)
+        .values(atualizado_em=func.now(), **values)
+        .returning(deliveries.c.codigo_rastreio)
+    )
+    return (await conn.execute(stmt)).scalar_one_or_none() is not None
+
+
+async def delete_delivery(conn: AsyncConnection, tracking_code: str) -> bool:
+    # As ocorrências vão junto (ON DELETE CASCADE); os endereços ficam, porque são compartilhados
+    stmt = (
+        delete(deliveries)
+        .where(deliveries.c.codigo_rastreio == tracking_code)
+        .returning(deliveries.c.codigo_rastreio)
+    )
+    return (await conn.execute(stmt)).scalar_one_or_none() is not None
+
+
+async def delivery_exists(conn: AsyncConnection, tracking_code: str) -> bool:
+    stmt = select(deliveries.c.codigo_rastreio).where(deliveries.c.codigo_rastreio == tracking_code)
+    return (await conn.execute(stmt)).first() is not None
 
 
 _recipient = addresses.alias("destinatario")

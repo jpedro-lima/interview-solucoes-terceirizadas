@@ -41,6 +41,11 @@ async def get_or_create_state(conn: AsyncConnection) -> RowMapping:
     return result.mappings().one()
 
 
+async def get_state(conn: AsyncConnection) -> RowMapping | None:
+    result = await conn.execute(select(sync_state).where(sync_state.c.id == 1))
+    return result.mappings().one_or_none()
+
+
 async def save_backfill_cursor(
     conn: AsyncConnection, cursor: datetime, *, done: bool = False
 ) -> None:

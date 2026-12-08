@@ -14,6 +14,7 @@ from sqlalchemy import (
     Table,
     func,
     insert,
+    not_,
     select,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -87,6 +88,7 @@ def _conditions(
     route: str | None,
     status: int | None,
     since: datetime | None,
+    missing_items: bool | None,
 ) -> list[ColumnElement[bool]]:
     table = external_requests.c
     conditions: list[ColumnElement[bool]] = []
@@ -100,6 +102,9 @@ def _conditions(
         conditions.append(table.status == status)
     if since:
         conditions.append(table.criado_em >= since)
+    if missing_items is not None:
+        has_missing = func.coalesce(func.jsonb_array_length(table.formato["faltando"]), 0) > 0
+        conditions.append(has_missing if missing_items else not_(has_missing))
     return conditions
 
 
@@ -111,10 +116,11 @@ async def list_requests(
     route: str | None = None,
     status: int | None = None,
     since: datetime | None = None,
+    missing_items: bool | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
-    conditions = _conditions(success, task, route, status, since)
+    conditions = _conditions(success, task, route, status, since, missing_items)
     total = await conn.scalar(
         select(func.count()).select_from(external_requests).where(*conditions)
     )

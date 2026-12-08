@@ -120,6 +120,10 @@ class SyncOrchestrator:
         self._halt()
         await asyncio.gather(*self._tasks, *self._on_demand.values(), return_exceptions=True)
 
+    @property
+    def format_reports(self) -> dict[str, dict[str, Any]]:
+        return self._client.format_reports
+
     def trigger_cycle(self) -> bool:
         """Antecipa o próximo ciclo do monitoramento. False se já houver um rodando."""
         if self._cycle_running:

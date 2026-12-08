@@ -10,6 +10,7 @@ from sqlalchemy import (
     String,
     Table,
     UniqueConstraint,
+    delete,
     select,
 )
 from sqlalchemy.dialects.postgresql import insert
@@ -73,3 +74,37 @@ async def list_occurrences(conn: AsyncConnection, tracking_code: str) -> list[di
     )
     result = await conn.execute(stmt)
     return [dict(row) for row in result.mappings()]
+
+
+async def create_occurrence(
+    conn: AsyncConnection, tracking_code: str, occurrence: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """CRUD: devolve a ocorrência criada, ou None se já existe uma com o mesmo tipo e horário."""
+    stmt = (
+        insert(occurrences)
+        .values(
+            codigo_rastreio=tracking_code, **{key: occurrence[key] for key in _OCCURRENCE_FIELDS}
+        )
+        .on_conflict_do_nothing(
+            index_elements=[
+                occurrences.c.codigo_rastreio,
+                occurrences.c.tipo,
+                occurrences.c.ocorrido_em,
+            ]
+        )
+        .returning(occurrences)
+    )
+    row = (await conn.execute(stmt)).mappings().one_or_none()
+    return dict(row) if row else None
+
+
+async def delete_occurrence(conn: AsyncConnection, tracking_code: str, occurrence_id: int) -> bool:
+    stmt = (
+        delete(occurrences)
+        .where(
+            occurrences.c.id == occurrence_id,
+            occurrences.c.codigo_rastreio == tracking_code,
+        )
+        .returning(occurrences.c.id)
+    )
+    return (await conn.execute(stmt)).scalar_one_or_none() is not None
