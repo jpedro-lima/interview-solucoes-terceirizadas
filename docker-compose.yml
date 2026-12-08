@@ -23,11 +23,23 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    ports:
-      - '127.0.0.1:8000:8000'
     restart: on-failure:3
     networks:
       - database
+      - rotacerta
+
+  nginx:
+    build:
+      context: ./nginx
+      additional_contexts:
+        front: ./rotacerta-front
+    depends_on:
+      - api
+    ports:
+      - '443:443'
+    volumes:
+      - ./nginx/cert:/etc/nginx/cert
+    networks:
       - rotacerta
 
 volumes:

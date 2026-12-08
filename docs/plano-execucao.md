@@ -33,6 +33,17 @@ Como os nomes de dados são os da API externa em todo o caminho (API externa →
   - `ERA`: sem código comentado.
 - A arquitetura é em camadas: controllers, schemas, models e services (ver 1.1).
 
+### Qualidade do código TypeScript (`rotacerta-front/`)
+
+| Ferramenta | Configuração |
+|---|---|
+| TypeScript | `tsc -b`, rodado pelo `npm run build`, com as opções do template do Vite (`noUnusedLocals`, `noUnusedParameters`…) |
+| Oxlint | `.oxlintrc.json` do template. A regra `react/only-export-components` fica desligada só em `src/components/ui/**`, gerado pelo shadcn |
+
+- **Todo passo da execução termina sem erros nem avisos** em `npm run build` e `npm run lint`.
+- O build separa o JavaScript em três arquivos (`react`, `vendor` e o código do app, via `codeSplitting` no `vite.config.ts`). Num arquivo só, ele passava dos 500 kB e o Vite avisava. As bibliotecas mudam menos que as páginas e continuam no cache do navegador entre as versões.
+- Não há formatador.
+
 ---
 
 Painel de consulta das entregas da **Atacadista Vasconcelos Ltda.** A nossa API varre a API do portal RotaCerta, grava tudo num banco próprio e serve o front. O front conhece apenas a nossa API.
@@ -44,10 +55,10 @@ Referências: [analise-rotacerta.md](analise-rotacerta.md) (análise do portal),
 ```
 rotacerta/
 ├── rotacerta-console/    # API FastAPI (seção 1.0)
-├── front/                # React + Vite + shadcn/ui (seção 3.0)
+├── rotacerta-front/      # React + Vite + shadcn/ui (seção 3.0)
+├── nginx/                # Dockerfile (build do front + nginx), nginx.conf, generate-cert.sh e cert/ (seção 3.2)
 ├── docs/                 # análise, sondagem, relatório e este plano
-├── cert/                 # certificado autoassinado do nginx, gerado na subida (fora do git)
-├── docker-compose.yml    # serviços api, db (postgres:15) e front (nginx)
+├── docker-compose.yml    # serviços api, db (postgres:15) e nginx
 ├── .env                  # fora do git
 └── .env.example
 ```
@@ -97,7 +108,8 @@ rotacerta-console/
     │   ├── dashboard.py           # /painel/resumo
     │   ├── sync.py                # /sincronizacao
     │   ├── external_requests.py   # /requisicoes e /metricas
-    │   └── errors.py              # ApiError
+    │   ├── dependencies.py        # o SyncOrchestrator do lifespan (app.state) como dependência
+    │   └── errors.py              # ApiError e os handlers que põem todo erro em {erro, mensagem}
     └── services/                  # integração externa e tarefas em segundo plano
         ├── rotacerta/
         │   ├── client.py          # único ponto que fala com a API externa (ver 1.2)
@@ -184,7 +196,7 @@ monitoramento:                                      │◄── a cada 30s, a p
 - Devolve contadores (novas, atualizadas, sem mudança) para o log.
 - **Uma transação curta por entrega.** Com uma transação por página, a carga inicial e o monitoramento gravando ao mesmo tempo travavam os mesmos endereços em ordens diferentes e entravam em deadlock. Como o upsert é idempotente, uma página interrompida é só relida.
 
-**Fila de histórico** (`history.py`). Na primeira subida são cerca de 1.900 detalhes, perto de 55 min a 38 req/min. Depois disso, umas poucas chamadas por minuto.
+**Fila de histórico** (`history.py`). Na primeira subida são cerca de 2.300 detalhes. **Medido em 06/12: cerca de 20 por minuto, ou seja, perto de 2 h.** As 38 vagas por minuto são divididas com o monitoramento, o resumo e as renovações (~4 por minuto), e cerca de 16% das tentativas de detalhe são 5xx, que gastam vaga e esperam 1 a 2 s antes de repetir. Depois disso, umas poucas chamadas por minuto.
 - Pendente = `historico_em IS NULL OR historico_em < atualizado_em`.
 - Ordem: os pendentes do mais recente para o mais antigo (`atualizado_em DESC`), lidos em lotes de 50. Um código sai do lote antes da busca: se ela falhar, ele volta num lote seguinte e não trava a fila.
 - `GET /v2/entregas/{codigo}` → upsert da entrega → insere as ocorrências que faltam (`ON CONFLICT DO NOTHING`) → `historico_em = atualizado_em` **da própria linha** depois do upsert. Assim uma edição local mais nova que o detalhe não fica pendente para sempre.
@@ -206,21 +218,24 @@ Valores da coluna `tarefa` em `requisicoes_externas`: `carga_inicial`, `monitora
 
 ### 1.4 Endpoints da nossa API (prefixo `/api`)
 
-- **Erros:** o formato é o mesmo da API externa, `{"erro": "<codigo>", "mensagem": "<texto em português>"}`.
-- **Swagger:** em `/api/docs`, ou seja, `https://localhost/api/docs`, configurado com `docs_url` e `openapi_url` sob o prefixo `/api`. O CRUD é feito por ele.
+- **Erros:** o formato é o mesmo da API externa, `{"erro": "<codigo>", "mensagem": "<texto em português>"}`, inclusive nos erros do próprio FastAPI:
+  - parâmetro fora do contrato: `422 parametro_invalido`, com os nomes dos parâmetros na mensagem (ex.: `Parâmetros inválidos: pagina, por_pagina.`). O Swagger documenta o 422 com o `ErrorOut`;
+  - rota inexistente: `404 rota_nao_encontrada`; método errado: `405 metodo_nao_permitido`; exceção não tratada: `500 erro_interno`, com o traceback só no log;
+  - os erros de cada rota (`404 nao_encontrada`, `503 sincronizacao_travada`) sobem como `ApiError`.
+- **Swagger:** em `/api/docs`, ou seja, `https://127.0.0.1/api/docs`, configurado com `docs_url` e `openapi_url` sob o prefixo `/api`. O CRUD é feito por ele.
 
 | Método e rota | O que faz |
 |---|---|
 | `GET /entregas` | Lista a partir do banco, com paginação própria e os mesmos nomes de parâmetros da API externa: `busca`, `status`, `uf_destino`, `atualizado_desde`, `ordenar` (`-criado_em` é o padrão; também `criado_em`, `-atualizado_em` e `atualizado_em`), `pagina` e `por_pagina` (padrão 20, máximo 100). Resposta: `{itens, pagina, por_pagina, total, total_paginas, sincronizado_em}`. |
-| `GET /entregas/{codigo_rastreio}` | Detalhe com `ocorrencias`, a partir do banco, buscando o histórico sob demanda. 404 se a entrega não existir. |
-| `POST /entregas` | Cria a entrega só no nosso banco. 409 se o código já existir. |
-| `PUT /entregas/{codigo_rastreio}` | Atualiza e grava `atualizado_em = agora`. Assim a edição local vale até a API externa mandar algo mais novo. |
-| `DELETE /entregas/{codigo_rastreio}` | Exclusão física. Se a entrega voltar a mudar lá fora, o monitoramento a recria. |
-| `GET` e `POST /entregas/{codigo_rastreio}/ocorrencias`, `DELETE /entregas/{codigo_rastreio}/ocorrencias/{id}` | Ocorrências da entrega. |
+| `GET /entregas/{codigo_rastreio}` | Detalhe com `ocorrencias` (cada uma com `id`, para o DELETE), a partir do banco, buscando o histórico sob demanda. `historico_pendente: true` avisa o front que as ocorrências podem estar incompletas (passaram os 5 s sem o histórico). `404 nao_encontrada` se a entrega não existir. Toda entrega traz também `historico_em`. |
+| `POST /entregas` | Cria a entrega só no nosso banco e responde `201` com o detalhe. Corpo (`DeliveryCreate`): todos os itens obrigatórios da 1.2, menos as datas do portal, que o servidor grava (`criado_em = atualizado_em = agora`). `entregue_em` é obrigatório com status `entregue` e vazio nos demais, como na API externa. Código e UFs vão para maiúsculas, a UF tem que ser uma das 27, e campo desconhecido dá 422. `409 ja_existe` se o código já existir. O `historico_em` fica vazio até a busca do histórico receber 404 lá fora. |
+| `PUT /entregas/{codigo_rastreio}` | Substitui todos os campos (o mesmo corpo do POST, sem o código) e grava `atualizado_em = agora`. Assim a edição local vale até a API externa mandar algo mais novo. 404 se a entrega não existir. |
+| `DELETE /entregas/{codigo_rastreio}` | Exclusão física, com as ocorrências (`204`). Se a entrega voltar a mudar lá fora, o monitoramento a recria. 404 se não existir. |
+| `GET` e `POST /entregas/{codigo_rastreio}/ocorrencias`, `DELETE /entregas/{codigo_rastreio}/ocorrencias/{id}` | Ocorrências da entrega; 404 se a entrega não existir. O POST (`201`) exige `tipo` (um dos 12 conhecidos), `descricao`, `local` e `ocorrido_em` (sem fuso, vale Brasília), e dá `409 ja_existe` para o mesmo tipo no mesmo horário. Uma ocorrência nova não muda o status nem o `atualizado_em` da entrega: o status muda pelo PUT. |
 | `GET /painel/resumo` | A cópia mais recente do resumo, como veio da API externa, com `sincronizado_em`. Se ainda não houver cópia, devolve tudo zerado e `sincronizado_em: null`. |
 | `GET /sincronizacao` | Estado da sincronização (ver 1.3). |
-| `POST /sincronizacao` | Dispara um ciclo do monitoramento na hora. Se já houver um rodando, devolve 202 sem iniciar outro. Com a sincronização travada, devolve `503 sincronizacao_travada`, com a causa na `mensagem`. |
-| `GET /requisicoes` | Log das chamadas à API externa, da mais recente para a mais antiga, com paginação (`pagina`, `por_pagina`), incluindo o `formato` de cada resposta (ver 1.2). Filtros: `sucesso`, `tarefa`, `rota`, `status`, `desde`. |
+| `POST /sincronizacao` | Dispara um ciclo do monitoramento na hora e devolve `202 {iniciado: true}`. Se já houver um rodando, devolve `202 {iniciado: false}` sem iniciar outro. Com a sincronização travada, devolve `503 sincronizacao_travada`, com a causa na `mensagem`. |
+| `GET /requisicoes` | Log das chamadas à API externa, da mais recente para a mais antiga, com paginação (`pagina`, `por_pagina`): `{itens, pagina, por_pagina, total, total_paginas}`, cada item com o `formato` da resposta (ver 1.2). Filtros: `sucesso`, `tarefa`, `rota`, `status`, `desde` e `faltando` (`true`: só as respostas em que faltou algum item, para achar quando a API externa mudou). |
 | `GET /metricas` | `{total, sucesso, falha, por_rota: [{rota, total, sucesso, falha}]}`, calculado por SQL sobre `requisicoes_externas`. |
 
 Os filtros de `GET /entregas` seguem a API externa com duas diferenças:
@@ -258,7 +273,7 @@ Os logs são em português.
 | 1.7.2 | Models: tabelas e funções de acesso (depende da seção 2.0) | Tabelas criadas na subida |
 | 1.7.3 | Cliente externo: sessão, limitador, tentativas e registro | Ficar mais de 10 min rodando: renovações sem `sessao_invalida`, nenhum 429 em `requisicoes_externas` |
 | 1.7.4 | Carga inicial, monitoramento e cópia do resumo | `count(*)` de `entregas` igual ao `total` externo; o monitoramento pega as entregas novas em até 30 s; simulando `credenciais_invalidas`, as tarefas param no 3º erro seguido, com o erro no log |
-| 1.7.5 | Fila de histórico e detalhe sob demanda | Pendentes chegando a 0 em cerca de 55 min; o detalhe aberto ganha o histórico em até 5 s |
+| 1.7.5 | Fila de histórico e detalhe sob demanda | Pendentes chegando a 0 (cerca de 2 h na primeira subida); o detalhe aberto ganha o histórico em até 5 s |
 | 1.7.6 | Controllers e schemas de leitura: entregas, resumo e sincronização | Filtros e paginação via `/api/docs` |
 | 1.7.7 | CRUD de entregas e ocorrências | Edição local sobrevive aos ciclos do monitoramento; 404 do detalhe marca `historico_em` |
 | 1.7.8 | `/requisicoes` e `/metricas` | Totais iguais à contagem de linhas de `requisicoes_externas` |
@@ -390,7 +405,7 @@ db:
 ```
 
 - A API só sobe depois que o banco estiver saudável (`depends_on: db: condition: service_healthy`). Ela conecta em `postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}`.
-- Redes: `database` liga o `db` à `api`, e `rotacerta` liga a `api` ao `front`. O front não enxerga o banco.
+- Redes: `database` liga o `db` à `api`, e `rotacerta` liga a `api` ao `nginx`. O nginx não enxerga o banco.
 - Até o passo 3.5.2, o serviço `api` também publica `127.0.0.1:8000`, para o Swagger abrir durante o desenvolvimento. Depois disso, a entrada é só pelo nginx.
 - `restart: on-failure:3` na `api`: se a subida falhar (por exemplo, credenciais erradas no `.env`), o Docker tenta de novo no máximo 3 vezes e desiste. Ver a seção 1.2.
 - Variáveis: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST=db` e `POSTGRES_HOST_PORT=5432`.
@@ -406,25 +421,26 @@ db:
 
 ---
 
-## 3.0 Front (`front/`)
+## 3.0 Front (`rotacerta-front/`)
 
 ### 3.1 Stack e estrutura
 
-- Projeto criado com Vite (`npm create vite@latest front -- --template react-ts`), em **TypeScript**.
-- shadcn/ui (Tailwind, Radix, ícones lucide) e mais quatro libs: `react-router`, `@tanstack/react-query`, `recharts` (base dos gráficos do shadcn) e `date-fns` (formatação em pt-BR).
-- **Dados da API:** React Query cuida do cache e do polling de 30 s. Os tipos em `src/api` têm nomes em inglês e campos iguais aos do JSON (`interface Delivery { codigo_rastreio: string; … }`).
-- **Filtros:** um Context puro do React (`FiltersProvider` no `App`). Os filtros de Entregas e de Requisições persistem ao navegar entre as páginas; recarregar o navegador volta ao padrão.
+- Projeto criado com Vite (`npm create vite@latest front -- --template react-ts`, pasta depois renomeada para `rotacerta-front/`), em **TypeScript**: Vite 8, React 19, TypeScript 7 e o Oxlint do template.
+- shadcn/ui (`npx shadcn@latest init -t vite -b radix -p nova`): Tailwind 4, Radix e o preset Nova, com ícones lucide, fonte Geist e cor base `neutral`. O `cn` das classes vem do pacote npm `cn`, mantido pelo shadcn, que exige **Node ≥ 22** (o Vite 8 também).
+- Mais quatro libs: `react-router` 7 (modo declarativo), `@tanstack/react-query`, `date-fns` (formatação em pt-BR) e `@date-fns/tz` (datas sempre no horário de Brasília). O toast é o `sonner`, instalado pelo shadcn.
+- **Dados da API:** React Query cuida do cache e do polling de 30 s, configurado uma vez no `QueryClient`. Os tipos em `src/api` têm nomes em inglês e campos iguais aos do JSON (`type Delivery = { codigo_rastreio: string; … }`). Cada recurso tem um `queryOptions` (`deliveriesQuery`, `summaryQuery`…), que as páginas passam ao `useQuery`.
+- **Erros:** um único ponto, no `QueryClient`, mostra a `mensagem` de qualquer erro num toast. O id do toast é o código do `erro`: consultas que falham juntas, e de novo a cada polling, atualizam o mesmo toast. 4xx não é repetido; sem conexão e 5xx ganham mais uma tentativa.
+- **Filtros:** um Context puro do React (`FiltersProvider` no `App`). Os filtros de Entregas e de Requisições persistem ao navegar entre as páginas; recarregar o navegador volta ao padrão. Os campos têm os nomes dos parâmetros da nossa API (`busca`, `uf_destino`…) e vão direto para a query string. Mudar um filtro volta para a página 1.
 
 ```
-front/
-├── Dockerfile            # node:20-alpine (build) → nginx:alpine
-├── nginx.conf            # HTTPS na 443, entrega a SPA e repassa /api para api:8000
-├── package.json · vite.config.ts · tsconfig.json · components.json (shadcn)
+rotacerta-front/          # sem Dockerfile: o build roda no nginx/Dockerfile
+├── package.json · vite.config.ts · tsconfig.json · components.json (shadcn) · .oxlintrc.json
 └── src/
-    ├── api/              # cliente fetch, uma função por recurso, tipos das respostas
+    ├── api/              # client (fetch e ApiError), types, queryClient e um arquivo por grupo de rotas
     ├── components/       # ui/ (gerados pelo shadcn) + componentes do domínio
-    ├── context/          # FiltersContext
-    ├── pages/            # DashboardPage, DeliveriesPage, RequestsPage
+    ├── context/          # filters.ts (Context, padrões e useFilters) e FiltersProvider.tsx
+    ├── hooks/            # useNow: relógio que faz andar os textos relativos ("há 6 min")
+    ├── pages/            # DeliveriesPage, RequestsPage
     ├── lib/              # formatação (data, moeda, peso), rótulos dos status, utils
     ├── App.tsx           # providers, layout e rotas
     └── main.tsx
@@ -432,66 +448,94 @@ front/
 
 ### 3.2 Docker, nginx e HTTPS
 
-- **Imagem:** build em dois estágios; o `npm run build` roda com Node e o resultado vai para o nginx.
+- **Imagem:** um único Dockerfile, em `nginx/`, com build em dois estágios. O `npm run build` roda no `node:22-alpine` e o resultado vai para o `nginx:alpine`. O contexto do build é `nginx/`, e o código do front entra pelo contexto nomeado `front` (`additional_contexts: front: ./rotacerta-front` no compose, lido com `COPY --from=front`). O Dockerfile copia só os arquivos do build, cada um nomeado, então a `cert/` não entra na imagem. O compose tem um único serviço para isso, o `nginx`.
+
+```
+nginx/
+├── Dockerfile            # node:22-alpine (build do rotacerta-front/) → nginx:alpine + openssl
+├── nginx.conf            # HTTPS na 443, entrega a SPA e repassa /api para api:8000
+├── generate-cert.sh      # gera o certificado autoassinado na subida, se ele faltar
+└── cert/                 # certificado autoassinado, montado em /etc/nginx/cert (fora do git)
+```
+
 - **nginx:**
-  - escuta só na **443 com SSL**, publicada como `${FRONT_HOST_PORT:-443}:443`;
-  - entrega a SPA, devolvendo o `index.html` para qualquer rota;
-  - repassa `/api/` para `http://api:8000`.
-- **Certificado autoassinado** na pasta `cert/` da raiz, montada no nginx:
-  - se `cert/rotacerta.crt` e `cert/rotacerta.key` não existirem, o container os gera na subida com `openssl` (CN e SAN `localhost`, validade de 365 dias);
+  - escuta só na **443 com SSL** e HTTP/2, publicada como `443:443` (porta fixa, sem variável no `.env`);
+  - `server_name 127.0.0.1 localhost`: o endereço principal é o IP, e `localhost` também funciona;
+  - entrega a SPA, devolvendo o `index.html` para qualquer rota, sempre revalidado (`no-cache`). Os arquivos de `/assets/` têm hash no nome e ficam em cache por 1 ano. Gzip ligado;
+  - repassa `/api/` para `http://api:8000`. O nome `api` é resolvido no DNS do Docker a cada requisição: o nginx sobe mesmo com a API fora do ar e acompanha o IP novo quando o container dela é recriado;
+  - se a API não responder, o próprio nginx devolve `502 {"erro": "api_indisponivel", "mensagem": "A API do painel não está respondendo."}`, no formato da nossa API, e o front mostra a `mensagem` como qualquer outro erro. Os erros que a API devolve passam como vieram.
+- **Certificado autoassinado** na pasta `nginx/cert/`, montada no nginx em `/etc/nginx/cert`:
+  - se `nginx/cert/rotacerta.crt` e `nginx/cert/rotacerta.key` não existirem, o `generate-cert.sh` (em `/docker-entrypoint.d`, que roda antes do nginx) os gera com `openssl` (CN `127.0.0.1`, SAN `IP:127.0.0.1` e `DNS:localhost`, validade de 365 dias). Um certificado que já existe não é refeito: para gerar de novo, apagar os dois arquivos e rodar `docker compose restart nginx`. A imagem do nginx não traz o `openssl`, que é instalado com `apk`;
+  - os arquivos ganham o dono da pasta. Se o Docker criar a `nginx/cert/`, tudo fica do root; criada antes pelo usuário (`mkdir nginx/cert`), dá para apagar sem sudo;
   - os arquivos ficam fora do git.
-- **Acesso:** `https://localhost` para o front e `https://localhost/api/docs` para o Swagger. O navegador avisa sobre o certificado autoassinado.
-- **Desenvolvimento local (opcional):** `npm run dev` com o proxy do Vite apontando `/api` para `https://localhost` (`secure: false`), usando a API que roda no Docker.
+- **Acesso:** `https://127.0.0.1` para o front e `https://127.0.0.1/api/docs` para o Swagger (`https://localhost` também funciona). O navegador avisa sobre o certificado autoassinado.
+- **Desenvolvimento local (opcional):** `npm run dev` com o proxy do Vite apontando `/api` para `https://127.0.0.1` (`secure: false`), usando a API que roda no Docker.
 
 ### 3.3 Páginas
 
-As rotas do front também ficam em português (`/`, `/entregas`, `/requisicoes`); os textos da interface, idem.
+As rotas do front também ficam em português (`/entregas`, `/requisicoes`); os textos da interface, idem. A raiz `/` e qualquer rota desconhecida levam a `/entregas`.
 
 **Layout geral.**
-- O cabeçalho tem a navegação (Painel, Entregas, Requisições).
-- Também mostra o status da sincronização, vindo de `GET /api/sincronizacao`: "Dados de HH:mm" e, enquanto a fila de histórico tiver pendentes, "Histórico X/Y".
-- Com `estado: pausada`, mostra o aviso "Reconectando à API externa". Com `estado: travada`, mostra um alerta vermelho com a `mensagem` do erro e desabilita o botão Atualizar; os dados do banco continuam na tela.
-- O botão **Atualizar** chama `POST /api/sincronizacao` e invalida as queries.
+- O cabeçalho tem a navegação (Entregas, Requisições).
+- Também mostra o status da sincronização, vindo de `GET /api/sincronizacao`: "Dados de HH:mm" (ou "dd/MM HH:mm" se não for de hoje) e, enquanto a fila de histórico tiver pendentes, "Histórico X/Y" (X = entregas com o histórico em dia). Esse status é consultado a cada 10 s enquanto houver pendentes ou a sincronização estiver pausada, e a cada 30 s no resto do tempo.
+- Com `estado: pausada`, mostra o aviso "Reconectando à API externa", em âmbar, ao lado do horário. Com `estado: travada`, mostra uma faixa vermelha (`Alert` do shadcn) logo abaixo do cabeçalho, na largura toda, com a `mensagem` do erro, o horário em que travou e a correção (`.env` e `docker compose up -d api`), e desabilita o botão Atualizar; os dados do banco continuam na tela.
+- O botão **Atualizar** chama `POST /api/sincronizacao`, que só dispara o ciclo. O ícone gira até o `sincronizado_em` mudar (no máximo 20 s, consultando a cada 1 s), e então todas as queries são invalidadas. Vale também para `{iniciado: false}`, quando já havia um ciclo rodando.
 
-**Painel (`/`).** Polling a cada 30 s de `GET /api/painel/resumo` e de `GET /api/entregas?ordenar=-atualizado_em&por_pagina=8`. Blocos:
-- indicadores: entregues hoje, pontualidade, em trânsito, atrasadas e tempo médio;
-- entregas por status; clicar num status preenche o filtro e abre Entregas;
-- criadas × entregues nos últimos 14 dias;
-- em trânsito por UF;
-- "Atualizadas recentemente" (8 linhas), que abre o drawer de detalhe ao clicar.
-
-**Tipo de gráfico, cores e posicionamento de cada bloco serão definidos durante a execução.**
+**Sem página de Painel**, por decisão do usuário (08/12). A API continua copiando o resumo da RotaCerta e servindo `GET /api/painel/resumo`, que o front não usa.
 
 **Entregas (`/entregas`).**
-- **Tabela:** 20 linhas por página. Colunas: código, nota fiscal, destinatário, destino, status, previsão e atualizado em.
-- **Filtros (no Context):** busca, o único campo livre, aplicada com Enter; status e UF em select; "atualizado desde" num calendário (incluir ou não a hora fica para a execução); ordenação em select.
-- **Atualização:** paginação e polling a cada 30 s.
-- **Detalhe:** clicar numa linha abre um drawer que busca `GET /api/entregas/{codigo_rastreio}` e mostra todos os campos e a linha do tempo das ocorrências.
+- Um card grande, que é só o contêiner ("Planilha de entregas"), com os filtros no topo, a tabela no meio e, no rodapé, a mesma paginação das Requisições ("Página X de Y · N entregas"). 20 linhas por página.
+- **Tabela** com aparência de planilha (grade em todas as células e cabeçalho destacado). Colunas: código, nota fiscal, destinatário, destino (cidade/UF), status, previsão e atualização. Os demais campos ficam no detalhe.
+- **Atualização** em texto relativo: "agora" (menos de 1 min), "há 6 min", "há 2 h", "há 3 dias". Vem do `formatDistanceStrict` do date-fns, com o locale pt-BR e minutos e horas abreviados. A data completa aparece ao passar o mouse. Um relógio de 30 s (`useNow`) faz o texto andar mesmo quando o polling não traz nada novo.
+- **Filtros (no Context):**
+  - busca, o único campo livre, aplicada com Enter (a API procura no código, na nota fiscal, no pedido, no destinatário e nas cidades, sem acento);
+  - status e UF de destino em select;
+  - ordenação em select: criação ou atualização, mais recentes ou mais antigas.
+
+  "Limpar filtros" volta ao padrão. Sem "atualizado desde" na tela, por decisão do usuário; a API continua aceitando `atualizado_desde`.
+- **Polling** a cada 30 s. Enquanto a página nova carrega, a anterior fica na tela, esmaecida.
+- **Detalhe:** clicar numa linha (ou no código, pelo teclado) abre um painel lateral (`Sheet` do shadcn), que busca `GET /api/entregas/{codigo_rastreio}`.
+  - Seções: identificação, destinatário e origem, carga, situação e datas.
+  - Por último, a linha do tempo das ocorrências, da mais recente para a mais antiga.
+  - Com `historico_pendente: true`, mostra o aviso "Histórico ainda sendo buscado na RotaCerta" e consulta o detalhe a cada 3 s até o histórico chegar.
 
 **Requisições (`/requisicoes`).**
-- `GET /api/metricas`: cards com total, sucesso, falha e % de falha, e uma tabela por rota.
-- `GET /api/requisicoes`: o log paginado, com filtros por sucesso, tarefa e status (no Context).
+- `GET /api/metricas`: uma linha de quatro cards (total, sucesso, falha e taxa de falha) e, abaixo, o **Relatório por rotas**: a tabela por rota com os mesmos números, num `Collapsible` do shadcn que começa fechado.
+- `GET /api/requisicoes`: o log fica num card grande, que é só o contêiner, com os filtros no topo e a paginação no rodapé ("Página X de Y · N requisições", com primeira, anterior, próxima e última). Dentro dele, **um card por tentativa, um por linha** (20 por página, da mais recente para a mais antiga), com as colunas alinhadas entre os cards (quando, status, chamada e duração) e todos os campos:
+  - método e rota;
+  - selo do status com ícone e texto: verde para 2xx, âmbar para 4xx, vermelho para 5xx e para 0 ("Sem resposta": timeout ou erro de rede);
+  - tarefa, número da tentativa e id;
+  - data com segundos e duração;
+  - URL decodificada;
+  - `erro`, quando houver;
+  - `formato`, quando houver (faltando, novos e a variável do `.env` a editar).
+- Filtros (no Context): sucesso, status HTTP (lista fixa com os que a sondagem mediu), rota (as de `/api/metricas`) e "só com item obrigatório faltando". "Limpar filtros" volta ao padrão. Sem filtro por tarefa nem por data na tela, por decisão do usuário; a API continua aceitando `tarefa` e `desde`.
 
 **Sem telas de CRUD.** Criar, editar e excluir é pelo Swagger em `/api/docs`.
 
 ### 3.4 Convenções visuais
 
 - Tema padrão do shadcn, **só claro**; os temas serão trocados depois.
-- Formato pt-BR: datas `dd/MM/yyyy HH:mm`, moeda `R$` e peso em `kg`.
+- Formato pt-BR: datas `dd/MM/yyyy HH:mm`, sempre no horário de Brasília (como a API devolve), qualquer que seja o fuso do navegador; moeda `R$` e peso em `kg`.
 - Rótulos de status iguais aos do portal: Aguardando coleta, Coletada, Em transferência, Saiu para entrega, Entregue, Com ocorrência, Devolvida, Cancelada.
-- Erros da nossa API aparecem como notificação (toast do shadcn, `sonner`), com a `mensagem` da resposta.
-- Os componentes do domínio (selo de status, drawer, linha do tempo, filtros, paginação, cards e gráficos) terão os detalhes definidos durante a execução.
+- Erros da nossa API aparecem como notificação (toast do shadcn, `sonner`, sempre claro), com a `mensagem` da resposta. Com a API fora do ar, a mensagem é a do JSON que o nginx devolve (ver 3.2).
+- Selo de status com as cores agrupadas pela situação, sempre com o rótulo escrito:
+  - cinza: aguardando coleta e coletada;
+  - azul: em transferência e saiu para entrega;
+  - verde: entregue;
+  - âmbar: com ocorrência;
+  - vermelho: devolvida e cancelada.
 
 ### 3.5 Ordem de implementação
 
 | Passo | Entrega | Como verificar |
 |---|---|---|
 | 3.5.1 | Projeto Vite + Tailwind + shadcn + libs, com layout e rotas | `npm run dev` mostra as 3 páginas vazias |
-| 3.5.2 | Dockerfile, nginx, certificado e proxy do `/api`; tirar do compose a porta `127.0.0.1:8000` da API, publicada até aqui só para desenvolvimento | `https://localhost` abre o front e `/api/docs` abre o Swagger; só a 443 (e a 5432) publicadas |
+| 3.5.2 | Dockerfile, nginx, certificado e proxy do `/api`; tirar do compose a porta `127.0.0.1:8000` da API, publicada até aqui só para desenvolvimento | `https://127.0.0.1` abre o front e `/api/docs` abre o Swagger; só a 443 (e a 5432) publicadas |
 | 3.5.3 | `src/api` (cliente e tipos), React Query e `FiltersContext` | As chamadas aparecem no log da API |
 | 3.5.4 | Cabeçalho com status da sincronização e botão Atualizar | Na primeira subida, o progresso do histórico avança |
-| 3.5.5 | Entregas: tabela, filtros, paginação e drawer | Os filtros sobrevivem à ida ao Painel e à volta |
-| 3.5.6 | Painel | Clicar num status abre Entregas já filtrada |
+| 3.5.5 | Entregas: tabela, filtros, paginação e detalhe lateral | Os filtros sobrevivem à ida ao Painel e à volta |
+| ~~3.5.6~~ | ~~Painel~~: removido por decisão do usuário (08/12) | — |
 | 3.5.7 | Requisições | Os totais batem com os de `/api/metricas` |
 
 ---
@@ -500,5 +544,5 @@ As rotas do front também ficam em português (`/`, `/entregas`, `/requisicoes`)
 
 1. **Base:** `.env` e `.env.example` completos, `docker-compose.yml` com `db` e `api` (2.5.1 e 1.7.1).
 2. **Banco:** tabelas e funções de acesso nos models (2.5.2 e 2.5.3).
-3. **API:** cliente externo, sincronização e endpoints (1.7.3 a 1.7.8). Ao final, a primeira sincronização roda: cerca de 3 min para a carga inicial das entregas e cerca de 55 min para a fila de histórico.
-4. **Front:** do 3.5.1 ao 3.5.7, com o `front` (nginx) entrando no compose no 3.5.2.
+3. **API:** cliente externo, sincronização e endpoints (1.7.3 a 1.7.8). Ao final, a primeira sincronização roda: cerca de 3 min para a carga inicial das entregas e cerca de 2 h para a fila de histórico (medido: ~20 detalhes por minuto).
+4. **Front:** do 3.5.1 ao 3.5.7, com o nginx entrando no compose no 3.5.2 (serviço `nginx`, que também faz o build do front).

@@ -30,7 +30,7 @@ payload: `{login: "", senha: ""}`
 ```json
 {
     "access_token": "",
-    "expira_em": "2026-12-04T12:19:36-03:00",
+    "expira_em": "",
     "liberado": true (se eu colocar liberado true fora do período, a aplicação responde?)
 }
 ```
@@ -44,14 +44,14 @@ request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/conta/estado`
 
 ```json
 {
-	"nome_empresa": "Atacadista Vasconcelos Ltda.",
+	"nome_empresa": "",
 	"login": "",
 	"liberado": true,
-	"fim_em": "2026-12-08T07:00:00-03:00",
+	"fim_em": "",
 	"envio_link": "",
 	"encerrado": false,
-	"prazo_envio_em": "2026-12-08T11:00:00-03:00",
-	"perfil": "respondido"
+	"prazo_envio_em": "",
+	"perfil": ""
 }
 ```
 
@@ -84,7 +84,7 @@ request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/painel/res
     "entregues_hoje": 138,
     "por_dia": [
 			{
-				"dia": "2026-11-21",
+				"dia": "",
 					"criadas": 22,
 					"entregues": 17
 			},
@@ -122,32 +122,32 @@ QueryString:`ordernar=-atualizado_em` `por_pagina=8`
 ```json
  "itens": [
         {
-            "codigo_rastreio": "RC0MTE67HP0J",
-            "nota_fiscal": "895113",
-            "pedido_cliente": "PED-902479",
+            "codigo_rastreio": "",
+            "nota_fiscal": "",
+            "pedido_cliente": "",
             "destinatario": {
-                "nome": "Mercado Garcia ME",
-                "cidade": "Maringá",
-                "uf": "PR"
+                "nome": "",
+                "cidade": "",
+                "uf": ""
             },
             "origem": {
-                "cidade": "Contagem",
-                "uf": "MG"
+                "cidade": "",
+                "uf": ""
             },
             "peso_kg": 400.34,
             "volumes": 13,
             "valor_mercadoria": 383.13,
             "valor_frete": 331.77,
-            "status": "em_transferencia",
-            "previsao_entrega": "2026-12-09",
+            "status": "",
+            "previsao_entrega": "",
             "entregue_em": null,
-            "criado_em": "2026-12-04T11:37:04-03:00",
-            "atualizado_em": "2026-12-04T12:25:31-03:00",
+            "criado_em": "",
+            "atualizado_em": "",
             "ultima_ocorrencia": {
-                "tipo": "saida_filial",
-                "descricao": "Objeto em transferência para a unidade de destino",
-                "local": "Unidade Contagem/MG",
-                "ocorrido_em": "2026-12-04T12:25:31-03:00"
+                "tipo": "",
+                "descricao": "",
+                "local": "",
+                "ocorrido_em": ""
             }
         },
 				...
@@ -160,43 +160,43 @@ QueryString:`ordernar=-atualizado_em` `por_pagina=8`
 
 ### Entregas/{id}
 
-request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/entregas/RC3GW4JLM3CA`
+request: GET `https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/entregas/{codigo}`
 
 ```json
 {
-    "codigo_rastreio": "RC3GW4JLM3CA",
-    "nota_fiscal": "933569",
-    "pedido_cliente": "PED-150077",
+    "codigo_rastreio": "",
+    "nota_fiscal": "",
+    "pedido_cliente": "",
     "destinatario": {
-        "nome": "Casa Melo EIRELI",
-        "cidade": "Londrina",
-        "uf": "PR"
+        "nome": "",
+        "cidade": "",
+        "uf": ""
     },
     "origem": {
-        "cidade": "Belo Horizonte",
-        "uf": "MG"
+        "cidade": "",
+        "uf": ""
     },
     "peso_kg": 643.41,
     "volumes": 13,
     "valor_mercadoria": 52827.32,
     "valor_frete": 2099.55,
-    "status": "entregue",
-    "previsao_entrega": "2026-12-06",
-    "entregue_em": "2026-12-04T12:30:46-03:00",
-    "criado_em": "2026-12-04T11:02:40-03:00",
-    "atualizado_em": "2026-12-04T12:30:46-03:00",
+    "status": "",
+    "previsao_entrega": "",
+    "entregue_em": "",
+    "criado_em": "",
+    "atualizado_em": "",
     "ultima_ocorrencia": {
-        "tipo": "entrega_realizada",
-        "descricao": "Entrega realizada com sucesso",
-        "local": "Londrina/PR",
-        "ocorrido_em": "2026-12-04T12:30:46-03:00"
+        "tipo": "",
+        "descricao": "",
+        "local": "",
+        "ocorrido_em": ""
     },
     "ocorrencias": [
         {
-            "tipo": "entrega_registrada",
-            "descricao": "Entrega registrada no sistema da transportadora",
-            "local": "Unidade Belo Horizonte/MG",
-            "ocorrido_em": "2026-12-04T11:02:40-03:00"
+            "tipo": "",
+            "descricao": "",
+            "local": "",
+            "ocorrido_em": ""
         },
 				...
 		]
@@ -229,72 +229,72 @@ curl -sS "https://rotacerta.solucoesterceirizadas.com.br/api/_/v2/painel/resumo"
 	"entregues_hoje": 201,
 	"por_dia": [
 		{
-			"dia": "2026-11-21",
+			"dia": "",
 			"criadas": 22,
 			"entregues": 17
 		},
 		{
-			"dia": "2026-11-22",
+			"dia": "",
 			"criadas": 24,
 			"entregues": 12
 		},
 		{
-			"dia": "2026-11-23",
+			"dia": "",
 			"criadas": 11,
 			"entregues": 19
 		},
 		{
-			"dia": "2026-11-24",
+			"dia": "",
 			"criadas": 12,
 			"entregues": 20
 		},
 		{
-			"dia": "2026-11-25",
+			"dia": "",
 			"criadas": 20,
 			"entregues": 21
 		},
 		{
-			"dia": "2026-11-26",
+			"dia": "",
 			"criadas": 23,
 			"entregues": 14
 		},
 		{
-			"dia": "2026-11-27",
+			"dia": "",
 			"criadas": 20,
 			"entregues": 10
 		},
 		{
-			"dia": "2026-11-28",
+			"dia": "",
 			"criadas": 18,
 			"entregues": 15
 		},
 		{
-			"dia": "2026-11-29",
+			"dia": "",
 			"criadas": 13,
 			"entregues": 19
 		},
 		{
-			"dia": "2026-11-30",
+			"dia": "",
 			"criadas": 14,
 			"entregues": 13
 		},
 		{
-			"dia": "2026-12-01",
+			"dia": "",
 			"criadas": 14,
 			"entregues": 19
 		},
 		{
-			"dia": "2026-12-02",
+			"dia": "",
 			"criadas": 16,
 			"entregues": 13
 		},
 		{
-			"dia": "2026-12-03",
+			"dia": "",
 			"criadas": 25,
 			"entregues": 27
 		},
 		{
-			"dia": "2026-12-04",
+			"dia": "",
 			"criadas": 238,
 			"entregues": 201
 		}

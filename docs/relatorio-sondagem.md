@@ -73,6 +73,7 @@ O corpo de erro é sempre `{"erro": "<codigo>", "mensagem": "<texto>"}`, com dua
 
 - **Envelope:** `{itens, pagina, por_pagina, total, total_paginas}`.
 - **Item:** `codigo_rastreio`, `nota_fiscal`, `pedido_cliente`, `destinatario{nome, cidade, uf}`, `origem{cidade, uf}`, `peso_kg`, `volumes`, `valor_mercadoria`, `valor_frete`, `status`, `previsao_entrega`, `entregue_em`, `criado_em`, `atualizado_em`, `ultima_ocorrencia{tipo, descricao, local, ocorrido_em}`. O item **não** traz `ocorrencias`; os parâmetros `incluir`, `expand` e `include` são ignorados.
+- **Atualização em 06/12/2026, entre 10:57 e 11:05, sem aviso:** `destinatario.nome` passou a se chamar `destinatario.razao_social`, `previsao_entrega` passou a se chamar `previsao` e apareceu o campo `canal_venda` (ex.: `"marketplace"`), na listagem e no detalhe. Os conteúdos são os mesmos; os demais campos e as ocorrências não mudaram. Tratado com os nomes aceitos em `RC_CAMPO_*` (ver o plano, seção 1.2).
 
 | Parâmetro | Comportamento |
 |---|---|
@@ -97,7 +98,8 @@ O corpo de erro é sempre `{"erro": "<codigo>", "mensagem": "<texto>"}`, com dua
 - O código diferencia maiúsculas de minúsculas: `rcxuswrr4qa2` → 404.
 - Número de ocorrências por status na amostra: aguardando_coleta 1, coletada 2, em_transferencia 3, em_rota_entrega 4–5, entregue 5, devolvida 5, cancelada 2, ocorrencia 4.
 - **O status anda para trás.** Uma entrega em `ocorrencia` na 1ª execução estava em `em_rota_entrega` na 2ª, depois de uma ocorrência `nova_tentativa`. O histórico só cresce, e o status atual é sempre o da última ocorrência.
-- Foram vistos 11 tipos de ocorrência:
+- Foram vistos 11 tipos de ocorrência. **Atualização em 06/12/2026:** a sincronização completa trouxe um 12º, `endereco_nao_localizado` (62 ocorrências).
+- Os 11 da sondagem:
 
 | `tipo` | `descricao` |
 |---|---|
@@ -188,7 +190,7 @@ O corpo de erro é sempre `{"erro": "<codigo>", "mensagem": "<texto>"}`, com dua
    - A renovação passa por um lock, para que só uma aconteça por vez.
    - Se a renovação der `sessao_invalida`, fazer novo login com as credenciais do `.env`.
 3. **Carga inicial da listagem.** São 33 páginas de 50; respeitando o limite, leva cerca de 1 min.
-4. **Carga inicial do histórico.** Exige cerca de 1.600 chamadas de detalhe. A 35 req/min, isso dá **≈ 45 min** só na primeira subida. O volume do Postgres evita repetir a carga a cada `up`.
+4. **Carga inicial do histórico.** Exige cerca de 1.600 chamadas de detalhe. A 35 req/min, isso dá **≈ 45 min** só na primeira subida. O volume do Postgres evita repetir a carga a cada `up`. **Medido em 06/12/2026:** com a base em ~2.300 entregas, a fila andou ~20 detalhes por minuto (as vagas são divididas com o monitoramento e o resumo, e ~16% das tentativas de detalhe são 5xx), então a primeira carga leva perto de 2 h.
 5. **Sincronização incremental.**
    - Consultar `atualizado_desde=<último atualizado_em menos uma margem>&ordenar=-atualizado_em&por_pagina=50`, enviando o valor sempre com `-03:00`.
    - O filtro é inclusivo e o upsert pela regra do maior `atualizado_em` absorve as repetições.
